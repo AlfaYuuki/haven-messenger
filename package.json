@@ -1,0 +1,16 @@
+{
+  "name": "haven-messenger",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "dev": "pnpm --filter @haven/client dev",
+    "build": "pnpm --filter @haven/shared build && pnpm --filter @haven/client build",
+    "test": "pnpm --filter @haven/shared test && pnpm --filter @haven/client test",
+    "typecheck": "pnpm --filter @haven/shared typecheck && pnpm --filter @haven/client typecheck"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}
