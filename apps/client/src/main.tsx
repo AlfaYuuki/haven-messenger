@@ -103,7 +103,7 @@ function App() {
 
   const checkPairing = () => run(async () => {
     if (!pairingToken) throw new Error('Create a pairing request first.');
-    const status = await api<{ status: string }>(`/api/devices/requests/status?token=${encodeURIComponent(pairingToken)}`);
+    const status = await api<{ status: string }>('/api/devices/requests/status', { method: 'POST', body: JSON.stringify({ pairingToken }) });
     setPairingStatus(status.status);
     if (status.status !== 'approved') {
       setNotice(status.status === 'expired' ? 'This pairing request expired. Start a new one.' : 'Still waiting for approval.');
