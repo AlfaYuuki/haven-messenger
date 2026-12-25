@@ -26,6 +26,7 @@ The Vite development server proxies `/api` to the local Worker. The Worker serve
 
 Before deployment:
 - Bind the production D1 database as `DB`.
+- Keep `keep_vars = true` in `apps/worker/wrangler.toml` so dashboard-configured `RP_ID` and `APP_ORIGIN` are preserved by Wrangler deployments.
 - Configure `RP_ID` to the exact host name of the client origin (for example, `chat.example.com`, without scheme or path).
 - Configure `APP_ORIGIN` to the exact HTTPS origin (for example, `https://chat.example.com`).
 - The Worker is configured to serve the built client from the same origin, so deploy the client and API together. Do not use broad wildcard origins.
@@ -61,8 +62,12 @@ The script generates a 256-bit random token, stores only its SHA-256 digest in D
 - `POST /api/devices/:id/revoke` with a fresh passkey assertion: revoke a device and its sessions.
 - `POST /api/auth/logout` and `POST /api/auth/logout-all`: revoke one or all account sessions.
 
-Sessions are opaque, seven-day tokens stored only as SHA-256 digests in D1 and delivered through Secure, HttpOnly, SameSite=Strict cookies. State-changing browser requests require the exact configured `Origin`. The Worker rate-limits authentication and pairing initiation by a one-way hash of the client IP.
+Sessions are opaque, seven-day tokens stored only as SHA-256 digests in D1 and delivered through Secure, HttpOnly, SameSite=Strict cookies. State-changing browser requests require the exact configured `Origin`. The Worker rate-limits authentication, pairing initiation, and step-up challenges by a one-way hash of the client IP. Pairing requests are capped at three outstanding requests per account. JSON request bodies are limited to 64 KiB. A scheduled hourly cleanup expires stale requests and removes old challenges, rate-limit buckets, invitations, and sessions.
 
 ## Security boundary
 
-M1 authenticates account access and authorizes devices. Only device-bound passkeys are accepted: synced/multi-device passkeys are rejected because they cannot enforce per-device approval. It does not establish E2EE device identity, exchange message keys, encrypt messages, or provide cryptographic recovery. Those are separate M2 requirements. Do not treat an approved device as E2EE-trusted until M2 device verification is implemented.
+M1 authenticates account access and authorizes devices. Only device-bound passkeys are accepted: synced/multi-device passkeys are rejected because they cannot enforce per-device approval. Registration excludes credentials already enrolled to the account, preventing accidental duplicate registration on a shared authenticator. It does not establish E2EE device identity, exchange message keys, encrypt messages, or provide cryptographic recovery. Those are separate M2 requirements. Do not treat an approved device as E2EE-trusted until M2 device verification is implemented.
+
+## Static asset security headers
+
+The client build includes `apps/client/public/_headers`. Cloudflare Workers Static Assets applies this file to static responses, including the content security policy, framing protection, MIME sniffing protection, referrer policy, and permissions policy. Worker-generated API responses set their own no-store and security headers.
