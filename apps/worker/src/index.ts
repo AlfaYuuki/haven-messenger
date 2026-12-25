@@ -148,18 +148,17 @@ async function claimChallenge(
   accountId: string | null,
   deviceId: string | null,
   contextId: string | null,
-): Promise<boolean> {
-  if (!challenge || challenge.length > 1024) return false;
+): Promise<string | null> {
+  if (!challenge || challenge.length > 1024) return null;
   const now = Date.now();
+  const digest = await sha256Hex(challenge);
   const result = await env.DB.prepare(
     `UPDATE auth_challenges SET consumed_at = ?
      WHERE challenge_hash = ? AND purpose = ?
        AND account_id IS ? AND device_id IS ? AND context_id IS ?
        AND consumed_at IS NULL AND expires_at > ?`,
-  ).bind(
-    now, await sha256Hex(challenge), purpose, accountId, deviceId, contextId, now,
-  ).run();
-  return result.meta.changes === 1;
+  ).bind(now, digest, purpose, accountId, deviceId, contextId, now).run();
+  return result.meta.changes === 1 ? digest : null;
 }
 
 async function createSession(
@@ -279,7 +278,7 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
     return json({ error: 'Too many attempts. Try again later.' }, 429);
   }
   const body = await readBody(request);
-  if (!body || typeof body.invitation !== 'string' || !isRecord(body.response)) {
+  if (!body || typeof body.invitation !== 'string' || typeof body.deviceId !== 'string' || !isRecord(body.response)) {
     return json({ error: 'Invalid registration request.' }, 400);
   }
   const invitationHash = await sha256Hex(body.invitation);
@@ -291,23 +290,21 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
 
   const response = body.response as unknown as RegistrationResponseJSON;
   const device = await env.DB.prepare(
-    `SELECT id, label FROM devices WHERE account_id = ? AND status = 'pending'
-     ORDER BY created_at DESC LIMIT 1`,
-  ).bind(invitation.account_id).first<{ id: string; label: string }>();
+    `SELECT id, label FROM devices WHERE id = ? AND account_id = ? AND status = 'pending'`,
+  ).bind(body.deviceId, invitation.account_id).first<{ id: string; label: string }>();
   if (!device) return json({ error: 'Registration session expired. Start again.' }, 400);
 
-  const challengeClaimed = await claimChallenge(
-    env, response.response?.clientDataJSON ? await extractChallenge(response.response.clientDataJSON) : '',
-    'registration', invitation.account_id, device.id, invitationHash,
+  const challenge = await extractChallenge(response.response?.clientDataJSON ?? '');
+  const challengeDigest = await claimChallenge(
+    env, challenge, 'registration', invitation.account_id, device.id, invitationHash,
   );
-  if (!challengeClaimed) return json({ error: 'Registration challenge expired or already used.' }, 400);
+  if (!challengeDigest) return json({ error: 'Registration challenge expired or already used.' }, 400);
 
   let verification;
   try {
     verification = await verifyRegistrationResponse({
       response,
-      expectedChallenge: async (challenge) => (await sha256Hex(challenge)) ===
-        await challengeDigestForDevice(env, invitation.account_id, device.id, invitationHash),
+      expectedChallenge: async (challenge) => (await sha256Hex(challenge)) === challengeDigest,
       expectedOrigin: env.APP_ORIGIN,
       expectedRPID: env.RP_ID,
       requireUserVerification: true,
@@ -354,17 +351,6 @@ async function extractChallenge(clientDataJSON: string): Promise<string> {
   }
 }
 
-async function challengeDigestForDevice(
-  env: Env, accountId: string, deviceId: string, contextId: string,
-): Promise<string> {
-  const row = await env.DB.prepare(
-    `SELECT challenge_hash FROM auth_challenges
-     WHERE account_id = ? AND device_id = ? AND context_id = ? AND purpose = 'registration'
-     ORDER BY created_at DESC LIMIT 1`,
-  ).bind(accountId, deviceId, contextId).first<{ challenge_hash: string }>();
-  return row?.challenge_hash ?? '';
-}
-
 async function loginOptions(request: Request, env: Env): Promise<Response> {
   if (!await rateLimit(env, request, 'login-options', 10)) {
     return json({ error: 'Too many attempts. Try again later.' }, 429);
@@ -392,16 +378,14 @@ async function loginVerify(request: Request, env: Env): Promise<Response> {
     return json({ error: 'Passkey was not recognized.' }, 401);
   }
   const challenge = await extractChallenge(response.response?.clientDataJSON ?? '');
-  if (!await claimChallenge(env, challenge, 'authentication', null, null, null)) {
-    return json({ error: 'Authentication challenge expired or already used.' }, 400);
-  }
+  const challengeDigest = await claimChallenge(env, challenge, 'authentication', null, null, null);
+  if (!challengeDigest) return json({ error: 'Authentication challenge expired or already used.' }, 400);
 
   let verification;
   try {
     verification = await verifyAuthenticationResponse({
       response,
-      expectedChallenge: async (value) => (await sha256Hex(value)) ===
-        await authenticationChallengeDigest(env, challenge),
+      expectedChallenge: async (value) => (await sha256Hex(value)) === challengeDigest,
       expectedOrigin: env.APP_ORIGIN,
       expectedRPID: env.RP_ID,
       requireUserVerification: true,
@@ -427,14 +411,6 @@ async function loginVerify(request: Request, env: Env): Promise<Response> {
     now, credential.credential_id,
   ).run();
   return issueSessionResponse(env, credential.account_id, credential.device_id, request);
-}
-
-async function authenticationChallengeDigest(env: Env, challenge: string): Promise<string> {
-  const row = await env.DB.prepare(
-    `SELECT challenge_hash FROM auth_challenges
-     WHERE challenge_hash = ? AND purpose = 'authentication'`,
-  ).bind(await sha256Hex(challenge)).first<{ challenge_hash: string }>();
-  return row?.challenge_hash ?? '';
 }
 
 async function createDeviceRequest(request: Request, env: Env): Promise<Response> {
@@ -564,16 +540,14 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
 
   const response = body.response as unknown as RegistrationResponseJSON;
   const challenge = await extractChallenge(response.response?.clientDataJSON ?? '');
-  if (!await claimChallenge(env, challenge, 'registration', row.account_id, row.pending_device_id, row.id)) {
-    return json({ error: 'Registration challenge expired or already used.' }, 400);
-  }
+  const challengeDigest = await claimChallenge(env, challenge, 'registration', row.account_id, row.pending_device_id, row.id);
+  if (!challengeDigest) return json({ error: 'Registration challenge expired or already used.' }, 400);
 
   let verification;
   try {
     verification = await verifyRegistrationResponse({
       response,
-      expectedChallenge: async (value) => (await sha256Hex(value)) ===
-        await challengeDigestForDevice(env, row.account_id, row.pending_device_id, row.id),
+      expectedChallenge: async (value) => (await sha256Hex(value)) === challengeDigest,
       expectedOrigin: env.APP_ORIGIN,
       expectedRPID: env.RP_ID,
       requireUserVerification: true,
