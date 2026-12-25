@@ -1,6 +1,6 @@
 # M1 — Identity & Authentication
 
-**Status:** M1.2–M1.4 security remediation implemented on the draft PR; hosted CI and automated SQLite-backed Worker tests are being validated. Real Cloudflare D1 and browser WebAuthn validation remain outstanding.  
+**Status:** M1.2–M1.4 implementation and security remediation are complete on the draft PR; hosted CI, automated SQLite-backed Worker tests, local Wrangler D1 migrations, typecheck, build, and Wrangler dry-run pass. Real Cloudflare D1 and browser/platform WebAuthn validation remain outstanding.  
 **Decisions:** Passkeys (WebAuthn); new-device authorization by an already-authorized device; exactly two account slots; no public signup.
 
 ## Scope
