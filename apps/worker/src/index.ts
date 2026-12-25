@@ -764,8 +764,10 @@ async function pairingRegistrationOptions(request: Request, env: Env): Promise<R
     `SELECT r.id, r.account_id, r.pending_device_id, d.label
      FROM device_authorization_requests r
      JOIN devices d ON d.id = r.pending_device_id
+     JOIN devices approver ON approver.id = r.approved_by_device_id
+       AND approver.account_id = r.account_id AND approver.status = 'active'
      WHERE r.pairing_token_hash = ? AND r.status = 'approved'
-       AND d.status = 'pending' AND r.expires_at > ?`,
+       AND d.status = 'pending' AND r.expires_at > ? AND r.consumed_at IS NULL`,
   ).bind(await sha256Hex(body.pairingToken), Date.now()).first<{
     id: string; account_id: 'owner-a' | 'owner-b'; pending_device_id: string; label: string;
   }>();
@@ -803,8 +805,10 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
     `SELECT r.id, r.account_id, r.pending_device_id, d.label
      FROM device_authorization_requests r
      JOIN devices d ON d.id = r.pending_device_id
+     JOIN devices approver ON approver.id = r.approved_by_device_id
+       AND approver.account_id = r.account_id AND approver.status = 'active'
      WHERE r.pairing_token_hash = ? AND r.status = 'approved'
-       AND r.expires_at > ? AND d.status = 'pending'`,
+       AND r.expires_at > ? AND d.status = 'pending' AND r.consumed_at IS NULL`,
   ).bind(await sha256Hex(body.pairingToken), Date.now()).first<{
     id: string; account_id: 'owner-a' | 'owner-b'; pending_device_id: string; label: string;
   }>();
