@@ -30,7 +30,9 @@ function App() {
   const [accountId, setAccountId] = useState<AccountId>('owner-a');
   const [deviceLabel, setDeviceLabel] = useState('');
   const [pairingToken, setPairingToken] = useState('');
+  const [pairingCode, setPairingCode] = useState('');
   const [pairingStatus, setPairingStatus] = useState('');
+  const [approvalCodes, setApprovalCodes] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
@@ -56,6 +58,12 @@ function App() {
   }, []);
 
   useEffect(() => { void refresh(); }, [refresh]);
+
+  useEffect(() => {
+    if (!me) return;
+    const timer = window.setInterval(() => { void refresh(); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [me, refresh]);
 
   const run = async (action: () => Promise<void>) => {
     setError('');
@@ -92,13 +100,14 @@ function App() {
 
   const createPairingRequest = () => run(async () => {
     if (!deviceLabel.trim()) throw new Error('Enter a name for this device.');
-    const result = await api<{ requestId: string; pairingToken: string; expiresAt: number }>(
+    const result = await api<{ requestId: string; pairingToken: string; pairingCode: string; expiresAt: number }>(
       '/api/devices/requests',
       { method: 'POST', body: JSON.stringify({ accountId, deviceLabel: deviceLabel.trim() }) },
     );
     setPairingToken(result.pairingToken);
+    setPairingCode(result.pairingCode);
     setPairingStatus('pending');
-    setNotice('Pairing request created. Approve it from an already-authorized device.');
+    setNotice('Pairing request created. Share the comparison code with the person approving this device through a separate channel.');
   });
 
   const checkPairing = () => run(async () => {
@@ -124,15 +133,39 @@ function App() {
     await refresh();
   });
 
+  const stepUp = async (contextId: string) => {
+    const { options } = await api<{ options: Parameters<typeof startAuthentication>[0]['optionsJSON'] }>(
+      '/api/auth/step-up/options',
+      { method: 'POST', body: JSON.stringify({ contextId }) },
+    );
+    return startAuthentication({ optionsJSON: options });
+  };
+
   const approve = (requestId: string) => run(async () => {
-    await api('/api/devices/requests/approve', { method: 'POST', body: JSON.stringify({ requestId }) });
-    setNotice('Device approved. The new device can now finish passkey enrollment.');
+    const pairingCodeValue = (approvalCodes[requestId] ?? '').trim().toUpperCase();
+    if (!/^[2-9A-HJ-NP-Z]{8}$/u.test(pairingCodeValue)) {
+      throw new Error('Enter the eight-character code shown on the new device.');
+    }
+    const response = await stepUp(`approve:${requestId}`);
+    await api('/api/devices/requests/approve', {
+      method: 'POST',
+      body: JSON.stringify({ requestId, pairingCode: pairingCodeValue, response }),
+    });
+    setApprovalCodes((current) => ({ ...current, [requestId]: '' }));
+    setNotice('Passkey verified and device approved.');
+    await refresh();
+  });
+
+  const deny = (requestId: string) => run(async () => {
+    await api('/api/devices/requests/deny', { method: 'POST', body: JSON.stringify({ requestId }) });
+    setNotice('Device request denied.');
     await refresh();
   });
 
   const revoke = (id: string) => run(async () => {
-    await api(`/api/devices/${id}/revoke`, { method: 'POST', body: '{}' });
-    setNotice('Device revoked and its sessions invalidated.');
+    const response = await stepUp(`revoke:${id}`);
+    await api(`/api/devices/${id}/revoke`, { method: 'POST', body: JSON.stringify({ response }) });
+    setNotice('Passkey verified. Device revoked and its sessions invalidated.');
     await refresh();
   });
 
@@ -142,7 +175,8 @@ function App() {
   });
 
   const logoutAll = () => run(async () => {
-    await api('/api/auth/logout-all', { method: 'POST', body: '{}' });
+    const response = await stepUp('logout-all');
+    await api('/api/auth/logout-all', { method: 'POST', body: JSON.stringify({ response }) });
     await refresh();
   });
 
@@ -187,12 +221,20 @@ function App() {
             </section>
 
             <section className="card">
-              <div className="card-heading"><div><p className="eyebrow">NEW DEVICE</p><h3>Approval requests</h3></div><span className="count">{requests.length}</span></div>
+              <div className="card-heading"><div><p className="eyebrow">NEW DEVICE</p><h3>Approval requests</h3></div><span className="count">{requests.length}</span><button className="text-button" disabled={busy} onClick={() => void refresh()}>Refresh</button></div>
               {requests.length ? <div className="device-list">
                 {requests.map((item) => (
                   <div className="request-row" key={item.id}>
                     <div><strong>{item.device_label}</strong><small>Expires {new Date(item.expires_at).toLocaleTimeString()}</small></div>
-                    <button className="button small" disabled={busy} onClick={() => void approve(item.id)}>Approve</button>
+                    <label>Compare code<input
+                      value={approvalCodes[item.id] ?? ''}
+                      onChange={(event) => setApprovalCodes((current) => ({ ...current, [item.id]: event.target.value.toUpperCase().replace(/[^2-9A-HJ-NP-Z]/gu, '').slice(0, 8) }))}
+                      maxLength={8}
+                      autoComplete="off"
+                      placeholder="8-character code"
+                    /></label>
+                    <button className="button small" disabled={busy} onClick={() => void approve(item.id)}>Verify & approve</button>
+                    <button className="text-button danger-text" disabled={busy} onClick={() => void deny(item.id)}>Deny</button>
                   </div>
                 ))}
               </div> : <p className="muted empty">No devices are waiting for approval.</p>}
@@ -209,7 +251,7 @@ function App() {
           <article className="card primary-card">
             <p className="eyebrow">RETURNING DEVICE</p>
             <h2>Sign in with a passkey</h2>
-            <p className="muted">Use the passkey already registered to this device or synced through your authenticator.</p>
+            <p className="muted">Use the device-bound passkey registered to this device. Synced passkeys are not accepted for per-device approval.</p>
             <button className="button full" disabled={busy} onClick={() => void login()}>{busy ? 'Please wait…' : 'Continue with passkey'} <span>↗</span></button>
             <div className="fine-print">Your biometric or device PIN stays with your authenticator. HAVEN never receives it.</div>
           </article>
@@ -226,15 +268,15 @@ function App() {
           <article className="card pair-card">
             <p className="eyebrow">ADDITIONAL DEVICE</p>
             <h2>Request device access</h2>
-            <p className="muted">An already-authorized device must approve this request before a passkey can be registered.</p>
+            <p className="muted">An already-authorized device must verify and approve this request before a device-bound passkey can be registered.</p>
             <label>Account<select value={accountId} onChange={(event) => setAccountId(event.target.value as AccountId)}><option value="owner-a">Account A</option><option value="owner-b">Account B</option></select></label>
             <label>Device name<input value={deviceLabel} onChange={(event) => setDeviceLabel(event.target.value)} maxLength={48} placeholder="e.g. Android phone" /></label>
             <button className="button secondary full" disabled={busy} onClick={() => void createPairingRequest()}>Create approval request</button>
             {pairingToken && <div className="pairing-box">
-              <span className="eyebrow">YOUR PRIVATE PAIRING TOKEN</span>
-              <code>{pairingToken}</code>
-              <button className="text-button" onClick={() => void navigator.clipboard?.writeText(pairingToken)}>Copy token</button>
-              <p className="muted">Keep this token on this device. Approve the request from another active device, then check below.</p>
+              <span className="eyebrow">PAIRING COMPARISON CODE</span>
+              <code>{pairingCode}</code>
+              <button className="text-button" onClick={() => void navigator.clipboard?.writeText(pairingCode)}>Copy code</button>
+              <p className="muted">Share this code with the approving person through a separate trusted channel. Never share the private pairing token.</p>
               <div className="pairing-footer"><span className={pairingStatus === 'approved' ? 'status-approved' : 'status-pending'}>{pairingStatus || 'pending'}</span><button className="button small" disabled={busy || pairingStatus === 'expired'} onClick={() => void checkPairing()}>Check & continue</button></div>
             </div>}
           </article>
