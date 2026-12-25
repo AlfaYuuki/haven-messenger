@@ -18,7 +18,7 @@ try {
   mkdirSync(tempWithSpaces);
   writeFileSync(
     join(binDirectory, 'pnpm.cmd'),
-    '@echo off\r\necho %*>>"%HAVEN_TEST_CAPTURE%"\r\nexit /b 0\r\n',
+    '@echo off\r\nsetlocal\r\n:loop\r\nif "%~1"=="" goto done\r\n>>"%HAVEN_TEST_CAPTURE%" echo(%~1\r\nshift\r\ngoto loop\r\n:done\r\nendlocal\r\nexit /b 0\r\n',
     'utf8',
   );
 
@@ -46,8 +46,10 @@ try {
   assert.equal((captured.match(/--remote/gu) ?? []).length, 2, 'Both scripts must target the remote flag in the mocked CLI call.');
   assert.equal((captured.match(/--file/gu) ?? []).length, 2, 'Both scripts must pass their temporary SQL file.');
   assert.equal((captured.match(/--yes/gu) ?? []).length, 2, 'Both scripts must explicitly pass --yes.');
-  assert.match(captured, /--file\s+"[^"]+\.sql"/u, 'SQL paths containing spaces must remain quoted.');
   assert.match(captured, /wrangler/gu);
+  const sqlArguments = captured.split(/\r?\n/u).filter((argument) => argument.endsWith('.sql'));
+  assert.equal(sqlArguments.length, 2, 'Each temporary SQL path must arrive as exactly one argument.');
+  assert.ok(sqlArguments.every((argument) => argument.includes('temp path with spaces')), 'SQL paths with spaces must survive command-line parsing.');
   console.log('Windows operator smoke test passed; Wrangler was mocked and no Cloudflare account was contacted.');
 } finally {
   rmSync(directory, { recursive: true, force: true });
