@@ -15,6 +15,10 @@ jobs:
           node-version: 22
       - run: pnpm install --no-frozen-lockfile
       - run: pnpm audit --audit-level=high
+      - name: Apply migrations to local Cloudflare D1
+        run: pnpm --filter @haven/worker exec wrangler d1 migrations apply haven-db --local --config wrangler.toml --yes
+      - name: Verify local D1 schema and fixed account slots
+        run: pnpm --filter @haven/worker exec wrangler d1 execute haven-db --local --config wrangler.toml --command "SELECT CASE WHEN COUNT(*) = 2 THEN 'PASS' ELSE 'FAIL' END AS result FROM accounts;" | grep -q PASS
       - run: pnpm test
       - run: pnpm typecheck
       - run: pnpm build
