@@ -76,15 +76,37 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 async function readBody(request: Request): Promise<Record<string, unknown> | null> {
+  const declaredLength = request.headers.get('Content-Length');
+  if (declaredLength !== null && (!/^\\d+$/u.test(declaredLength) || Number(declaredLength) > 64 * 1024)) {
+    return null;
+  }
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
   try {
-    const declaredLength = Number(request.headers.get('Content-Length') ?? 0);
-    if (declaredLength > 64 * 1024) return null;
-    const raw = await request.text();
-    if (new TextEncoder().encode(raw).byteLength > 64 * 1024) return null;
-    const value: unknown = JSON.parse(raw);
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > 64 * 1024) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const value: unknown = JSON.parse(new TextDecoder().decode(bytes));
     return isRecord(value) ? value : null;
   } catch {
     return null;
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -811,6 +833,9 @@ async function denyDeviceRequest(request: Request, env: Env, session: Session): 
 }
 
 async function pairingRegistrationOptions(request: Request, env: Env): Promise<Response> {
+  if (!await rateLimit(env, request, 'pairing-registration-options', 10)) {
+    return json({ error: 'Too many registration attempts. Try again later.' }, 429, responseHeaders(request, env));
+  }
   const body = await readBody(request);
   if (!body || typeof body.pairingToken !== 'string') return json({ error: 'Pairing token is required.' }, 400);
   const row = await env.DB.prepare(
@@ -850,6 +875,9 @@ async function pairingRegistrationOptions(request: Request, env: Env): Promise<R
 }
 
 async function pairingRegistrationVerify(request: Request, env: Env): Promise<Response> {
+  if (!await rateLimit(env, request, 'pairing-registration-verify', 10)) {
+    return json({ error: 'Too many registration attempts. Try again later.' }, 429, responseHeaders(request, env));
+  }
   const body = await readBody(request);
   if (!body || typeof body.pairingToken !== 'string' || !isRecord(body.response)) {
     return json({ error: 'Invalid pairing registration request.' }, 400);
