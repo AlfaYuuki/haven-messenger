@@ -362,6 +362,39 @@ describe('device enrollment transaction guarantees', () => {
     expect(second.status).toBe(403);
   });
 
+  it('does not consume a pairing window when pending-device creation fails', async () => {
+    const token = 'pairing-window-token-for-transaction-test-1234567890';
+    const now = Date.now();
+    database.prepare(
+      `INSERT INTO device_pairing_windows
+       (id, account_id, opened_by_device_id, token_hash, expires_at, created_at)
+       VALUES ('77777777-7777-4777-8777-777777777777', 'owner-a', ?, ?, ?, ?)`,
+    ).run(approverId, sha256(token), now + 600_000, now);
+    database.exec(`
+      CREATE TRIGGER reject_new_pending_device
+      BEFORE INSERT ON devices
+      WHEN NEW.status = 'pending'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated device insert failure');
+      END;
+    `);
+
+    const request = new Request('http://localhost:8787/api/devices/requests', {
+      method: 'POST',
+      headers: { Origin: 'http://localhost:8787', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pairingWindowToken: token, deviceLabel: 'New phone' }),
+    });
+    const result = await worker.fetch(request, env);
+
+    expect(result.status).toBe(500);
+    expect(
+      database.prepare('SELECT used_by_request_id FROM device_pairing_windows WHERE token_hash = ?').get(sha256(token)).used_by_request_id,
+    ).toBeNull();
+    expect(
+      database.prepare('SELECT COUNT(*) AS total FROM device_authorization_requests WHERE pairing_token_hash != ?').get(sha256(pairingToken)).total,
+    ).toBe(0);
+  });
+
   it('excludes credentials from revoked devices when enrolling a new passkey', async () => {
     const now = Date.now();
     database.prepare(
