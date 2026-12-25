@@ -79,6 +79,12 @@ function validLabel(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length >= 1 && value.trim().length <= 48;
 }
 
+function createPairingCode(): string {
+  const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  return Array.from(bytes, (byte) => alphabet[byte & 31]).join('');
+}
+
 function validAccount(value: unknown): value is 'owner-a' | 'owner-b' {
   return typeof value === 'string' && ACCOUNT_SLOTS.has(value);
 }
@@ -143,7 +149,7 @@ async function rateLimit(
 async function saveChallenge(
   env: Env,
   challenge: string,
-  purpose: 'registration' | 'authentication',
+  purpose: 'registration' | 'authentication' | 'device-approval',
   accountId: string | null,
   deviceId: string | null,
   contextId: string | null,
@@ -162,7 +168,7 @@ async function saveChallenge(
 async function claimChallenge(
   env: Env,
   challenge: string,
-  purpose: 'registration' | 'authentication',
+  purpose: 'registration' | 'authentication' | 'device-approval',
   accountId: string | null,
   deviceId: string | null,
   contextId: string | null,
@@ -503,6 +509,7 @@ async function createDeviceRequest(request: Request, env: Env): Promise<Response
   const deviceId = crypto.randomUUID();
   const requestId = crypto.randomUUID();
   const pairingToken = createOpaqueToken();
+  const pairingCode = createPairingCode();
   const pendingCount = await env.DB.prepare(
     `SELECT COUNT(*) AS total FROM device_authorization_requests
      WHERE account_id = ? AND status = 'pending' AND expires_at > ?`,
@@ -517,14 +524,14 @@ async function createDeviceRequest(request: Request, env: Env): Promise<Response
     ).bind(deviceId, body.accountId, body.deviceLabel.trim(), now),
     env.DB.prepare(
       `INSERT INTO device_authorization_requests
-        (id, account_id, pending_device_id, pairing_token_hash, status, expires_at, created_at)
-       VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+        (id, account_id, pending_device_id, pairing_token_hash, verification_code_hash, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
     ).bind(
-      requestId, body.accountId, deviceId, await sha256Hex(pairingToken),
+      requestId, body.accountId, deviceId, await sha256Hex(pairingToken), await sha256Hex(pairingCode),
       now + PAIRING_TTL_MS, now,
     ),
   ]);
-  return json({ requestId, pairingToken, expiresAt: now + PAIRING_TTL_MS }, 201, responseHeaders(request, env));
+  return json({ requestId, pairingToken, pairingCode, expiresAt: now + PAIRING_TTL_MS }, 201, responseHeaders(request, env));
 }
 
 async function pairingStatus(request: Request, env: Env): Promise<Response> {
@@ -564,24 +571,132 @@ async function listPendingRequests(request: Request, env: Env, session: Session)
   return json({ requests: rows.results }, 200, responseHeaders(request, env));
 }
 
+async function stepUpOptions(request: Request, env: Env, session: Session): Promise<Response> {
+  const body = await readBody(request);
+  const contextId = body?.contextId;
+  if (
+    typeof contextId !== 'string' || contextId.length > 128 ||
+    !(contextId === 'logout-all' || /^approve:[0-9a-f-]{36}$/u.test(contextId) || /^revoke:[0-9a-f-]{36}$/u.test(contextId))
+  ) return json({ error: 'Invalid step-up action.' }, 400, responseHeaders(request, env));
+
+  const credential = await env.DB.prepare(
+    `SELECT pc.credential_id, pc.transports_json
+     FROM passkey_credentials pc
+     JOIN devices d ON d.id = pc.device_id
+     WHERE pc.device_id = ? AND d.account_id = ? AND d.status = 'active'`,
+  ).bind(session.device_id, session.account_id).first<{ credential_id: string; transports_json: string }>();
+  if (!credential) return json({ error: 'This device has no active passkey.' }, 403, responseHeaders(request, env));
+
+  const options = await generateAuthenticationOptions({
+    rpID: env.RP_ID,
+    userVerification: 'required',
+    allowCredentials: [{ id: credential.credential_id, transports: parseTransports(credential.transports_json) }],
+  });
+  await saveChallenge(env, options.challenge, 'device-approval', session.account_id, session.device_id, contextId);
+  return json({ options }, 200, responseHeaders(request, env));
+}
+
+async function verifyStepUp(
+  env: Env,
+  session: Session,
+  contextId: string,
+  responseValue: unknown,
+): Promise<boolean> {
+  if (!isRecord(responseValue) || typeof responseValue.id !== 'string') return false;
+  const credential = await credentialForId(env, responseValue.id);
+  if (!credential || credential.device_id !== session.device_id || credential.account_id !== session.account_id || credential.device_status !== 'active') {
+    return false;
+  }
+  const response = responseValue as unknown as AuthenticationResponseJSON;
+  const challenge = await extractChallenge(response.response?.clientDataJSON ?? '');
+  const challengeDigest = await claimChallenge(
+    env, challenge, 'device-approval', session.account_id, session.device_id, contextId,
+  );
+  if (!challengeDigest) return false;
+
+  let verification;
+  try {
+    verification = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge: async (value) => (await sha256Hex(value)) === challengeDigest,
+      expectedOrigin: env.APP_ORIGIN,
+      expectedRPID: env.RP_ID,
+      requireUserVerification: true,
+      credential: {
+        id: credential.credential_id,
+        publicKey: new Uint8Array(credential.public_key),
+        counter: credential.sign_count,
+        transports: parseTransports(credential.transports_json),
+      },
+    });
+  } catch {
+    return false;
+  }
+  if (!verification.verified) return false;
+  await env.DB.prepare(
+    `UPDATE passkey_credentials SET sign_count = ?, backup_state = ?, last_used_at = ?
+     WHERE credential_id = ? AND device_id = ?`,
+  ).bind(
+    verification.authenticationInfo.newCounter,
+    verification.authenticationInfo.credentialBackedUp ? 1 : 0,
+    Date.now(), credential.credential_id, session.device_id,
+  ).run();
+  return true;
+}
+
 async function approveDevice(request: Request, env: Env, session: Session): Promise<Response> {
   const body = await readBody(request);
-  if (!body || typeof body.requestId !== 'string') return json({ error: 'Request ID is required.' }, 400);
+  if (
+    !body || typeof body.requestId !== 'string' ||
+    typeof body.pairingCode !== 'string' || !/^[2-9A-HJ-NP-Z]{8}$/u.test(body.pairingCode) ||
+    !isRecord(body.response)
+  ) return json({ error: 'Request ID, matching pairing code, and fresh passkey verification are required.' }, 400, responseHeaders(request, env));
+
+  if (!await verifyStepUp(env, session, `approve:${body.requestId}`, body.response)) {
+    return json({ error: 'Fresh passkey verification failed. The request was not approved.' }, 401, responseHeaders(request, env));
+  }
+
   const now = Date.now();
   const result = await env.DB.prepare(
     `UPDATE device_authorization_requests
      SET status = 'approved', approved_by_device_id = ?, resolved_at = ?
      WHERE id = ? AND account_id = ? AND status = 'pending' AND expires_at > ?
+       AND consumed_at IS NULL AND verification_code_hash = ?
        AND EXISTS (
          SELECT 1 FROM devices approver
          WHERE approver.id = ? AND approver.account_id = ? AND approver.status = 'active'
+       )
+       AND EXISTS (
+         SELECT 1 FROM devices pending
+         WHERE pending.id = device_authorization_requests.pending_device_id
+           AND pending.account_id = device_authorization_requests.account_id
+           AND pending.status = 'pending'
        )`,
   ).bind(
     session.device_id, now, body.requestId, session.account_id, now,
-    session.device_id, session.account_id,
+    await sha256Hex(body.pairingCode), session.device_id, session.account_id,
   ).run();
-  if (result.meta.changes !== 1) return json({ error: 'Request is unavailable or cannot be approved by this device.' }, 409);
+  if (result.meta.changes !== 1) return json({ error: 'Request is unavailable, code does not match, or this device cannot approve it.' }, 409, responseHeaders(request, env));
   return json({ approved: true }, 200, responseHeaders(request, env));
+}
+
+async function denyDeviceRequest(request: Request, env: Env, session: Session): Promise<Response> {
+  const body = await readBody(request);
+  if (!body || typeof body.requestId !== 'string') return json({ error: 'Request ID is required.' }, 400, responseHeaders(request, env));
+  const now = Date.now();
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE device_authorization_requests SET status = 'denied', resolved_at = ?
+       WHERE id = ? AND account_id = ? AND status = 'pending' AND expires_at > ?`,
+    ).bind(now, body.requestId, session.account_id, now),
+    env.DB.prepare(
+      `UPDATE devices SET status = 'revoked', revoked_at = ?
+       WHERE id = (SELECT pending_device_id FROM device_authorization_requests WHERE id = ? AND status = 'denied')
+         AND account_id = ? AND status = 'pending'`,
+    ).bind(now, body.requestId, session.account_id),
+  ]);
+  if (results[0]?.meta.changes !== 1) return json({ error: 'Request is unavailable or already resolved.' }, 409, responseHeaders(request, env));
+  return json({ denied: true }, 200, responseHeaders(request, env));
 }
 
 async function pairingRegistrationOptions(request: Request, env: Env): Promise<Response> {
@@ -719,6 +834,11 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
 }
 
 async function revokeDevice(request: Request, env: Env, session: Session, deviceId: string): Promise<Response> {
+  const body = await readBody(request);
+  if (!body || !isRecord(body.response)) return json({ error: 'Fresh passkey verification is required.' }, 400, responseHeaders(request, env));
+  if (!await verifyStepUp(env, session, `revoke:${deviceId}`, body.response)) {
+    return json({ error: 'Fresh passkey verification failed. The device was not revoked.' }, 401, responseHeaders(request, env));
+  }
   const now = Date.now();
   const revoked = await env.DB.batch([
     env.DB.prepare(
@@ -769,6 +889,11 @@ async function logout(request: Request, env: Env, session: Session): Promise<Res
 }
 
 async function logoutAll(request: Request, env: Env, session: Session): Promise<Response> {
+  const body = await readBody(request);
+  if (!body || !isRecord(body.response)) return json({ error: 'Fresh passkey verification is required.' }, 400, responseHeaders(request, env));
+  if (!await verifyStepUp(env, session, 'logout-all', body.response)) {
+    return json({ error: 'Fresh passkey verification failed. Other sessions were not revoked.' }, 401, responseHeaders(request, env));
+  }
   const now = Date.now();
   await env.DB.batch([
     env.DB.prepare(
@@ -829,9 +954,11 @@ export default {
       if (!session) return json({ error: 'Authentication required.' }, 401, headers);
       if (url.pathname === '/api/auth/logout' && request.method === 'POST') return await logout(request, env, session);
       if (url.pathname === '/api/auth/logout-all' && request.method === 'POST') return await logoutAll(request, env, session);
+      if (url.pathname === '/api/auth/step-up/options' && request.method === 'POST') return await stepUpOptions(request, env, session);
       if (url.pathname === '/api/devices' && request.method === 'GET') return await listDevices(request, env, session);
       if (url.pathname === '/api/devices/requests' && request.method === 'GET') return await listPendingRequests(request, env, session);
       if (url.pathname === '/api/devices/requests/approve' && request.method === 'POST') return await approveDevice(request, env, session);
+      if (url.pathname === '/api/devices/requests/deny' && request.method === 'POST') return await denyDeviceRequest(request, env, session);
       const revokeMatch = url.pathname.match(/^\/api\/devices\/([0-9a-f-]{36})\/revoke$/u);
       if (revokeMatch && request.method === 'POST') return await revokeDevice(request, env, session, revokeMatch[1]!);
       if ((request.method === 'GET' || request.method === 'HEAD') && !url.pathname.startsWith('/api/')) {
