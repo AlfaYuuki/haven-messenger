@@ -83,12 +83,28 @@ function validAccount(value: unknown): value is 'owner-a' | 'owner-b' {
   return typeof value === 'string' && ACCOUNT_SLOTS.has(value);
 }
 
+function configurationIsValid(env: Env): boolean {
+  try {
+    const origin = new URL(env.APP_ORIGIN);
+    const rpMatches = origin.hostname === env.RP_ID || origin.hostname.endsWith(`.${env.RP_ID}`);
+    const secureOrigin = origin.protocol === 'https:' || origin.hostname === 'localhost';
+    return origin.origin === env.APP_ORIGIN && rpMatches && secureOrigin && env.RP_ID.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function originAllowed(request: Request, env: Env): boolean {
   return request.headers.get('Origin') === env.APP_ORIGIN;
 }
 
 function responseHeaders(request: Request, env: Env): Headers {
-  const headers = new Headers({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache' });
+  const headers = new Headers({
+    'Cache-Control': 'no-store',
+    'Pragma': 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  });
   if (request.headers.get('Origin') === env.APP_ORIGIN) {
     headers.set('Access-Control-Allow-Origin', env.APP_ORIGIN);
     headers.set('Access-Control-Allow-Credentials', 'true');
@@ -635,6 +651,9 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const headers = responseHeaders(request, env);
+    if (!configurationIsValid(env)) {
+      return json({ error: 'Authentication service configuration is incomplete or invalid.' }, 503, headers);
+    }
 
     if (request.method === 'OPTIONS') {
       if (request.headers.get('Origin') !== env.APP_ORIGIN) return new Response(null, { status: 403 });
