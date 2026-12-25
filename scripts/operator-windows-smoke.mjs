@@ -36,11 +36,7 @@ try {
       [join(process.cwd(), 'scripts', script), account],
       { cwd: process.cwd(), env, encoding: 'utf8' },
     );
-    assert.equal(
-      result.status,
-      0,
-      `${script} failed on Windows.\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
-    );
+    assert.equal(result.status, 0, `${script} failed on Windows (exit ${result.status}).`);
   }
 
   const captured = readFileSync(capturePath, 'utf8');
