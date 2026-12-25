@@ -20,12 +20,11 @@ try {
     'utf8',
   );
 
-  const env = {
-    ...process.env,
-    PATH: `${binDirectory}${delimiter}${process.env.PATH ?? ''}`,
-    HAVEN_TEST_CAPTURE: capturePath,
-    HAVEN_CONFIRM_ACCOUNT_RECOVERY: 'owner-a',
-  };
+  const env = { ...process.env };
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
+  env[pathKey] = `${binDirectory}${delimiter}${env[pathKey] ?? ''}`;
+  env.HAVEN_TEST_CAPTURE = capturePath;
+  env.HAVEN_CONFIRM_ACCOUNT_RECOVERY = 'owner-a';
 
   for (const [script, account] of [
     ['issue-first-device-invitation.mjs', 'owner-a'],
