@@ -1,6 +1,6 @@
 # M1 — Identity & Authentication
 
-**Status:** M1.2–M1.4 implementation committed; live integration and security validation remain.  
+**Status:** M1.2–M1.4 security remediation implemented on the draft PR; hosted CI and automated SQLite-backed Worker tests are being validated. Real Cloudflare D1 and browser WebAuthn validation remain outstanding.  
 **Decisions:** Passkeys (WebAuthn); new-device authorization by an already-authorized device; exactly two account slots; no public signup.
 
 ## Scope
@@ -36,19 +36,22 @@ Registration and authentication ceremonies must:
 
 The Worker currently has a Web Crypto helper for SHA-256 challenge digests, high-entropy opaque tokens, and atomic one-time challenge consumption. These primitives are not a substitute for the WebAuthn library's ceremony verification.
 
-Passkey credentials are per device. Store credential IDs, public keys, supported transports, and authenticator metadata only as needed. No passkey private key or biometric data is sent to HAVEN.
+Passkey credentials are per device. Only device-bound credentials (`credentialDeviceType === 'singleDevice'`) are accepted; synced/multi-device credentials are rejected because they cannot guarantee per-device authorization. Registration sends the account's existing credentials in `excludeCredentials` to prevent accidental duplicate registration. Store credential IDs, public keys, supported transports, and authenticator metadata only as needed. No passkey private key or biometric data is sent to HAVEN.
 
-For synced passkeys, authenticator signature counters may be zero or non-monotonic. Apply the selected library's documented counter and backup-state guidance; do not blindly reject every non-increasing counter.
+The current M1 policy rejects synced passkeys, so a credential must remain bound to the enrolling authenticator. Continue to follow the selected library's documented signature-counter behavior; do not add a naive strict-increment rule.
 
 ## Device enrollment and approval
 
 - The first device for each account is enrolled through a controlled, one-time invitation.
 - A new device creates a pending authorization request. It cannot access account data or obtain a normal session while pending.
 - An already-active device belonging to the same account must explicitly approve the request.
-- Cross-account approval is forbidden. Revoked devices cannot approve. Approval requests expire and are single-use.
+- The requesting device displays an eight-character comparison code. The approver must receive and enter the matching code through a separate trusted channel; the code is stored only as a digest.
+- Approval requires a fresh passkey assertion from the approving device, not merely an existing seven-day session cookie.
+- Cross-account approval is forbidden. Revoked devices cannot approve. Approval requests expire and are single-use; `consumed_at` is written atomically with credential enrollment.
 - Pairing requests carry only a hash of a one-time pairing token in the database.
 - A pending device becomes active only after the server has verified its passkey registration ceremony and recorded the approval.
-- Revocation immediately invalidates sessions for that device.
+- Revocation immediately invalidates sessions for that device and cancels unconsumed approvals issued by it. Logout-all invalidates all sessions and outstanding requests.
+- Enrollment, revocation, and their associated session state changes are committed through D1 batches. The last-active-device guard is enforced in the revocation `UPDATE` itself.
 - M1 approval authorizes account access only. M2 must add cryptographic device identity, authenticated key exchange, verification, and secure multi-device key distribution.
 
 ## Sessions
@@ -56,13 +59,14 @@ For synced passkeys, authenticator signature counters may be zero or non-monoton
 - Generate opaque, high-entropy session tokens on the server.
 - Return tokens only over HTTPS and store only a SHA-256 digest in D1.
 - Browser clients should use Secure, HttpOnly, SameSite cookies; never localStorage or sessionStorage for bearer tokens.
-- Use short, configurable session lifetimes, server-side revocation, rotation after sensitive transitions, and CSRF protection for cookie-authenticated state changes.
+- Use short, configurable session lifetimes, server-side revocation, rotation after successful device approval/revocation, and CSRF protection for cookie-authenticated state changes.
+- Require a fresh passkey assertion before approving a device, revoking a device, or revoking all sessions.
 - Every protected request checks session expiry/revocation and active device status.
 - Logout revokes the current session; logout-all revokes all sessions for the account.
 
 ## Data model
 
-The initial D1 migration defines accounts, devices, passkey credentials, one-time challenges, one-time first-device invitations, pending device-authorization requests, and hashed sessions. Device authorization requests store a digest of their one-time pairing token. Timestamps are Unix milliseconds. The schema intentionally stores no plaintext messages or E2EE private keys.
+The D1 migrations define accounts, devices, passkey credentials, one-time challenges, one-time first-device invitations, pending device-authorization requests, and hashed sessions. Device authorization requests store digests of the one-time pairing token and comparison code, plus an atomic `consumed_at` marker. The account row records first-device enrollment completion. Timestamps are Unix milliseconds. The schema intentionally stores no plaintext messages or E2EE private keys.
 
 ## API work packages
 
@@ -70,7 +74,7 @@ The initial D1 migration defines accounts, devices, passkey credentials, one-tim
 2. **M1.2 — Passkey ceremonies:** select and pin the maintained WebAuthn libraries; implement registration and authentication challenge/verification endpoints, D1 challenge persistence, and ceremony security tests.
 3. **M1.3 — Provisioning and device approval:** controlled first-device invite issuance, pending device flow, approval and revocation.
 4. **M1.4 — Sessions and client UX:** secure cookie/session lifecycle, sign-in UI, device list, approval UI and logout.
-5. **M1.5 — Security validation:** replay, expiry, origin/RP ID, cross-account, revoked-device, rate-limit and session tests; document deployment secrets/bindings without committing values.
+5. **M1.5 — Security validation:** automated route and SQLite-backed transaction regression tests cover pairing method, revoked approvers, failed enrollment rollback, fresh passkey step-up, and session rotation. Remaining checks include real D1, real browser WebAuthn, concurrency, rate limits, origin/RP ID, cross-account and session expiry tests; document deployment secrets/bindings without committing values.
 
 ## Security acceptance criteria
 
@@ -78,8 +82,11 @@ The initial D1 migration defines accounts, devices, passkey credentials, one-tim
 - Public signup is absent.
 - Passkey ceremonies reject invalid origin/RP ID, invalid signatures, wrong ceremony types, expired challenges and replay.
 - A pending device cannot access protected routes.
-- Only an active device of the same account can approve a pending device.
-- Revoked devices cannot authenticate, approve, or reuse sessions.
+- Only an active device of the same account can approve a pending device, with a matching out-of-band comparison code and fresh passkey assertion.
+- Synced/multi-device passkeys are rejected; already-enrolled credentials are excluded from new registration ceremonies.
+- Revoked devices cannot authenticate, approve, or reuse sessions; approvals they issued are invalidated.
+- Enrollment is atomic: a failed credential insert cannot leave an active device without a passkey or consume the first-device invitation.
+- Sensitive approval/revocation actions rotate the current session; logout-all ends all sessions.
 - Session token plaintext is never persisted or logged.
 - No plaintext message content or E2EE private key is stored by the backend.
 - Security-sensitive operations are tested against both account slots and cross-account attempts.
