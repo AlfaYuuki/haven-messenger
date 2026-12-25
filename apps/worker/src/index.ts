@@ -286,6 +286,12 @@ async function bootstrapOptions(request: Request, env: Env): Promise<Response> {
      VALUES (?, ?, ?, 'pending', ?)`,
   ).bind(deviceId, invitation.account_id, body.deviceLabel.trim(), now).run();
 
+  const existingCredentials = await env.DB.prepare(
+    `SELECT pc.credential_id, pc.transports_json
+     FROM passkey_credentials pc
+     JOIN devices d ON d.id = pc.device_id
+     WHERE d.account_id = ?`,
+  ).bind(invitation.account_id).all<{ credential_id: string; transports_json: string }>();
   const options = await generateRegistrationOptions({
     rpName: 'HAVEN',
     rpID: env.RP_ID,
@@ -293,6 +299,10 @@ async function bootstrapOptions(request: Request, env: Env): Promise<Response> {
     userDisplayName: invitation.account_id === 'owner-a' ? 'HAVEN Account A' : 'HAVEN Account B',
     userID: new TextEncoder().encode(invitation.account_id),
     attestationType: 'none',
+    excludeCredentials: existingCredentials.results.map((credential) => ({
+      id: credential.credential_id,
+      transports: parseTransports(credential.transports_json),
+    })),
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
   });
   await saveChallenge(env, options.challenge, 'registration', invitation.account_id, deviceId, invitationHash);
@@ -344,6 +354,9 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
 
   const now = Date.now();
   const info = verification.registrationInfo;
+  if (info.credentialDeviceType !== 'singleDevice') {
+    return json({ error: 'HAVEN requires a device-bound passkey. Synced passkeys cannot enforce per-device approval.' }, 400, responseHeaders(request, env));
+  }
   const enrollment = await env.DB.batch([
     env.DB.prepare(
       `UPDATE first_device_invitations SET used_at = ?
@@ -371,7 +384,7 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
     ).bind(
       info.credential.id, device.id, info.credential.publicKey, info.credential.counter,
       JSON.stringify(info.credential.transports ?? []),
-      info.credentialBackedUp ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
+      info.credentialDeviceType === 'multiDevice' ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
       invitationHash, invitation.account_id, now, device.id, invitation.account_id,
     ),
     env.DB.prepare(
@@ -585,6 +598,12 @@ async function pairingRegistrationOptions(request: Request, env: Env): Promise<R
   }>();
   if (!row) return json({ error: 'Pairing has not been approved or has expired.' }, 403);
 
+  const existingCredentials = await env.DB.prepare(
+    `SELECT pc.credential_id, pc.transports_json
+     FROM passkey_credentials pc
+     JOIN devices d ON d.id = pc.device_id
+     WHERE d.account_id = ?`,
+  ).bind(row.account_id).all<{ credential_id: string; transports_json: string }>();
   const options = await generateRegistrationOptions({
     rpName: 'HAVEN',
     rpID: env.RP_ID,
@@ -592,6 +611,10 @@ async function pairingRegistrationOptions(request: Request, env: Env): Promise<R
     userDisplayName: row.account_id === 'owner-a' ? 'HAVEN Account A' : 'HAVEN Account B',
     userID: new TextEncoder().encode(row.account_id),
     attestationType: 'none',
+    excludeCredentials: existingCredentials.results.map((credential) => ({
+      id: credential.credential_id,
+      transports: parseTransports(credential.transports_json),
+    })),
     authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
   });
   await saveChallenge(env, options.challenge, 'registration', row.account_id, row.pending_device_id, row.id);
@@ -637,6 +660,9 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
 
   const now = Date.now();
   const info = verification.registrationInfo;
+  if (info.credentialDeviceType !== 'singleDevice') {
+    return json({ error: 'HAVEN requires a device-bound passkey. Synced passkeys cannot enforce per-device approval.' }, 400, responseHeaders(request, env));
+  }
   const enrollment = await env.DB.batch([
     env.DB.prepare(
       `UPDATE device_authorization_requests
@@ -672,7 +698,7 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
     ).bind(
       info.credential.id, row.pending_device_id, info.credential.publicKey, info.credential.counter,
       JSON.stringify(info.credential.transports ?? []),
-      info.credentialBackedUp ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
+      info.credentialDeviceType === 'multiDevice' ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
       row.id, row.account_id, row.pending_device_id, now, now,
     ),
     env.DB.prepare(
@@ -787,29 +813,29 @@ export default {
     }
 
     try {
-      if (url.pathname === '/api/auth/bootstrap/options' && request.method === 'POST') return bootstrapOptions(request, env);
-      if (url.pathname === '/api/auth/bootstrap/verify' && request.method === 'POST') return bootstrapVerify(request, env);
-      if (url.pathname === '/api/auth/login/options' && request.method === 'POST') return loginOptions(request, env);
-      if (url.pathname === '/api/auth/login/verify' && request.method === 'POST') return loginVerify(request, env);
-      if (url.pathname === '/api/devices/requests' && request.method === 'POST') return createDeviceRequest(request, env);
-      if (url.pathname === '/api/devices/requests/status' && request.method === 'POST') return pairingStatus(request, env);
-      if (url.pathname === '/api/devices/requests/registration/options' && request.method === 'POST') return pairingRegistrationOptions(request, env);
-      if (url.pathname === '/api/devices/requests/registration/verify' && request.method === 'POST') return pairingRegistrationVerify(request, env);
+      if (url.pathname === '/api/auth/bootstrap/options' && request.method === 'POST') return await bootstrapOptions(request, env);
+      if (url.pathname === '/api/auth/bootstrap/verify' && request.method === 'POST') return await bootstrapVerify(request, env);
+      if (url.pathname === '/api/auth/login/options' && request.method === 'POST') return await loginOptions(request, env);
+      if (url.pathname === '/api/auth/login/verify' && request.method === 'POST') return await loginVerify(request, env);
+      if (url.pathname === '/api/devices/requests' && request.method === 'POST') return await createDeviceRequest(request, env);
+      if (url.pathname === '/api/devices/requests/status' && request.method === 'POST') return await pairingStatus(request, env);
+      if (url.pathname === '/api/devices/requests/registration/options' && request.method === 'POST') return await pairingRegistrationOptions(request, env);
+      if (url.pathname === '/api/devices/requests/registration/verify' && request.method === 'POST') return await pairingRegistrationVerify(request, env);
 
       const session = await getSession(request, env);
       if (url.pathname === '/api/me' && request.method === 'GET') {
         return session ? json({ accountId: session.account_id, deviceId: session.device_id, deviceLabel: session.device_label }, 200, headers) : json({ error: 'Authentication required.' }, 401, headers);
       }
       if (!session) return json({ error: 'Authentication required.' }, 401, headers);
-      if (url.pathname === '/api/auth/logout' && request.method === 'POST') return logout(request, env, session);
-      if (url.pathname === '/api/auth/logout-all' && request.method === 'POST') return logoutAll(request, env, session);
-      if (url.pathname === '/api/devices' && request.method === 'GET') return listDevices(request, env, session);
-      if (url.pathname === '/api/devices/requests' && request.method === 'GET') return listPendingRequests(request, env, session);
-      if (url.pathname === '/api/devices/requests/approve' && request.method === 'POST') return approveDevice(request, env, session);
+      if (url.pathname === '/api/auth/logout' && request.method === 'POST') return await logout(request, env, session);
+      if (url.pathname === '/api/auth/logout-all' && request.method === 'POST') return await logoutAll(request, env, session);
+      if (url.pathname === '/api/devices' && request.method === 'GET') return await listDevices(request, env, session);
+      if (url.pathname === '/api/devices/requests' && request.method === 'GET') return await listPendingRequests(request, env, session);
+      if (url.pathname === '/api/devices/requests/approve' && request.method === 'POST') return await approveDevice(request, env, session);
       const revokeMatch = url.pathname.match(/^\/api\/devices\/([0-9a-f-]{36})\/revoke$/u);
-      if (revokeMatch && request.method === 'POST') return revokeDevice(request, env, session, revokeMatch[1]!);
+      if (revokeMatch && request.method === 'POST') return await revokeDevice(request, env, session, revokeMatch[1]!);
       if ((request.method === 'GET' || request.method === 'HEAD') && !url.pathname.startsWith('/api/')) {
-        return env.ASSETS.fetch(request);
+        return await env.ASSETS.fetch(request);
       }
       return json({ error: 'Not found.' }, 404, headers);
     } catch {
