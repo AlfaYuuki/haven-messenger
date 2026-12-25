@@ -42,7 +42,16 @@ const PAIRING_TTL_MS = 10 * 60 * 1000;
 const ACCOUNT_SLOTS = new Set(['owner-a', 'owner-b']);
 
 function json(data: unknown, status = 200, headers: HeadersInit = {}): Response {
-  return Response.json(data, { status, headers });
+  const responseHeaders = new Headers({
+    'Cache-Control': 'no-store',
+    'Pragma': 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+  });
+  new Headers(headers).forEach((value, key) => responseHeaders.set(key, value));
+  return Response.json(data, { status, headers: responseHeaders });
 }
 
 function parseCookie(request: Request, name: string): string | null {
@@ -68,7 +77,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 async function readBody(request: Request): Promise<Record<string, unknown> | null> {
   try {
-    const value: unknown = await request.json();
+    const declaredLength = Number(request.headers.get('Content-Length') ?? 0);
+    if (declaredLength > 64 * 1024) return null;
+    const raw = await request.text();
+    if (new TextEncoder().encode(raw).byteLength > 64 * 1024) return null;
+    const value: unknown = JSON.parse(raw);
     return isRecord(value) ? value : null;
   } catch {
     return null;
@@ -110,6 +123,8 @@ function responseHeaders(request: Request, env: Env): Headers {
     'Pragma': 'no-cache',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
   });
   if (request.headers.get('Origin') === env.APP_ORIGIN) {
     headers.set('Access-Control-Allow-Origin', env.APP_ORIGIN);
@@ -968,5 +983,39 @@ export default {
     } catch {
       return json({ error: 'The request could not be completed.' }, 500, headers);
     }
+  },
+  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+    const month = 30 * day;
+    await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE device_authorization_requests SET status = 'expired', resolved_at = ?
+         WHERE status = 'pending' AND expires_at <= ?`,
+      ).bind(now, now),
+      env.DB.prepare(
+        `UPDATE devices SET status = 'revoked', revoked_at = ?
+         WHERE status = 'pending' AND id IN (
+           SELECT pending_device_id FROM device_authorization_requests WHERE status = 'expired'
+         )`,
+      ).bind(now),
+      env.DB.prepare(
+        `DELETE FROM auth_challenges
+         WHERE expires_at <= ? OR (consumed_at IS NOT NULL AND consumed_at <= ?)`,
+      ).bind(now, now - day),
+      env.DB.prepare('DELETE FROM auth_rate_limits WHERE window_start < ?').bind(now - day),
+      env.DB.prepare(
+        `DELETE FROM first_device_invitations
+         WHERE expires_at <= ? OR (used_at IS NOT NULL AND used_at <= ?)`,
+      ).bind(now, now - month),
+      env.DB.prepare(
+        `DELETE FROM sessions
+         WHERE (expires_at <= ? OR revoked_at IS NOT NULL) AND created_at <= ?`,
+      ).bind(now, now - month),
+      env.DB.prepare(
+        `DELETE FROM device_authorization_requests
+         WHERE status IN ('denied', 'expired') AND created_at <= ?`,
+      ).bind(now - 3 * month),
+    ]);
   },
 };
