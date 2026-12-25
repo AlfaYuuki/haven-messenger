@@ -36,9 +36,9 @@ Registration and authentication ceremonies must:
 
 The Worker currently has a Web Crypto helper for SHA-256 challenge digests, high-entropy opaque tokens, and atomic one-time challenge consumption. These primitives are not a substitute for the WebAuthn library's ceremony verification.
 
-Passkey credentials are per device. Only device-bound credentials (`credentialDeviceType === 'singleDevice'`) are accepted; synced/multi-device credentials are rejected because they cannot guarantee per-device authorization. Registration sends the account's existing credentials in `excludeCredentials` to prevent accidental duplicate registration. Store credential IDs, public keys, supported transports, and authenticator metadata only as needed. No passkey private key or biometric data is sent to HAVEN.
+Passkeys are account credentials and may be device-bound or synced. M1 accepts both because synced passkeys are necessary for broad platform compatibility. Approval authorizes the credential for the account; it does not prove that the credential is confined to one physical device. Registration sends the account's existing credentials in `excludeCredentials` to prevent accidental duplicate registration. Store credential IDs, public keys, supported transports, and authenticator backup metadata only as needed. No passkey private key or biometric data is sent to HAVEN.
 
-The current M1 policy rejects synced passkeys, so a credential must remain bound to the enrolling authenticator. Continue to follow the selected library's documented signature-counter behavior; do not add a naive strict-increment rule.
+M1 records WebAuthn backup eligibility and backup state for accepted credentials. Continue to follow the selected library's documented signature-counter behavior; do not add a naive strict-increment rule. M2 must establish separate cryptographic device identities and trust relationships before HAVEN can claim per-physical-device isolation.
 
 ## Device enrollment and approval
 
