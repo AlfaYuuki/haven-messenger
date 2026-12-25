@@ -31,7 +31,7 @@ Public source code does not expose private D1 records or private conversations b
 ## Security requirements still outstanding
 
 - Real Cloudflare D1 and HTTPS/browser WebAuthn integration tests.
-- Final lockfile and frozen dependency installation.
+- Current-head CI confirmation after the latest client-side secret-state cleanup.
 - Independent security review and recovery testing.
 - M2 E2EE device identity, authenticated key exchange, verification, encrypted message storage, and secure key recovery.
 - Production secrets, backup, retention, monitoring, and incident-response configuration.
