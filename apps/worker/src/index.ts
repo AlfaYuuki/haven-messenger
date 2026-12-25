@@ -371,9 +371,10 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
 
   const now = Date.now();
   const info = verification.registrationInfo;
-  if (info.credentialDeviceType !== 'singleDevice') {
-    return json({ error: 'HAVEN requires a device-bound passkey. Synced passkeys cannot enforce per-device approval.' }, 400, responseHeaders(request, env));
-  }
+  // M1 authorizes a passkey credential, not a physical device. Synced
+  // passkeys are supported; cryptographic device identity is introduced in M2.
+  const backupEligible = info.credentialDeviceType === 'multiDevice' ? 1 : 0;
+  const backupState = info.credentialBackedUp ? 1 : 0;
   const enrollment = await env.DB.batch([
     env.DB.prepare(
       `UPDATE first_device_invitations SET used_at = ?
@@ -401,7 +402,7 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
     ).bind(
       info.credential.id, device.id, info.credential.publicKey, info.credential.counter,
       JSON.stringify(info.credential.transports ?? []),
-      0, info.credentialBackedUp ? 1 : 0, now,
+      backupEligible, backupState, now,
       invitationHash, invitation.account_id, now, device.id, invitation.account_id,
     ),
     env.DB.prepare(
@@ -833,9 +834,10 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
 
   const now = Date.now();
   const info = verification.registrationInfo;
-  if (info.credentialDeviceType !== 'singleDevice') {
-    return json({ error: 'HAVEN requires a device-bound passkey. Synced passkeys cannot enforce per-device approval.' }, 400, responseHeaders(request, env));
-  }
+  // M1 authorizes a passkey credential, not a physical device. Synced
+  // passkeys are supported; cryptographic device identity is introduced in M2.
+  const backupEligible = info.credentialDeviceType === 'multiDevice' ? 1 : 0;
+  const backupState = info.credentialBackedUp ? 1 : 0;
   const enrollment = await env.DB.batch([
     env.DB.prepare(
       `UPDATE device_authorization_requests
@@ -871,7 +873,7 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
     ).bind(
       info.credential.id, row.pending_device_id, info.credential.publicKey, info.credential.counter,
       JSON.stringify(info.credential.transports ?? []),
-      0, info.credentialBackedUp ? 1 : 0, now,
+      backupEligible, backupState, now,
       row.id, row.account_id, row.pending_device_id, now, now,
     ),
     env.DB.prepare(
@@ -1083,6 +1085,15 @@ export default {
         `DELETE FROM auth_challenges
          WHERE expires_at <= ? OR (consumed_at IS NOT NULL AND consumed_at <= ?)`,
       ).bind(now, now - day),
+      env.DB.prepare(
+        `UPDATE devices SET status = 'revoked', revoked_at = ?
+         WHERE status = 'pending' AND created_at <= ?
+           AND NOT EXISTS (
+             SELECT 1 FROM auth_challenges c
+             WHERE c.device_id = devices.id AND c.purpose = 'registration'
+               AND c.consumed_at IS NULL AND c.expires_at > ?
+           )`,
+      ).bind(now, now - PAIRING_TTL_MS, now),
       env.DB.prepare('DELETE FROM auth_rate_limits WHERE window_start < ?').bind(now - day),
       env.DB.prepare(
         `DELETE FROM first_device_invitations
