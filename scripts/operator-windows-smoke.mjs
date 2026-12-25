@@ -46,7 +46,7 @@ try {
   assert.equal((captured.match(/--remote/gu) ?? []).length, 2, 'Both scripts must target the remote flag in the mocked CLI call.');
   assert.equal((captured.match(/--file/gu) ?? []).length, 2, 'Both scripts must pass their temporary SQL file.');
   assert.equal((captured.match(/--yes/gu) ?? []).length, 2, 'Both scripts must explicitly pass --yes.');
-  assert.match(captured, /--file\\s+"[^"]+\\.sql"/u, 'SQL paths containing spaces must remain quoted.');
+  assert.match(captured, /--file\s+"[^"]+\.sql"/u, 'SQL paths containing spaces must remain quoted.');
   assert.match(captured, /wrangler/gu);
   console.log('Windows operator smoke test passed; Wrangler was mocked and no Cloudflare account was contacted.');
 } finally {
