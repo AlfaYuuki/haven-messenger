@@ -12,8 +12,10 @@ if (process.platform !== 'win32') {
 const directory = mkdtempSync(join(tmpdir(), 'haven-windows-smoke-'));
 try {
   const binDirectory = join(directory, 'bin');
+  const tempWithSpaces = join(directory, 'temp path with spaces');
   const capturePath = join(directory, 'captured-args.txt');
   mkdirSync(binDirectory);
+  mkdirSync(tempWithSpaces);
   writeFileSync(
     join(binDirectory, 'pnpm.cmd'),
     '@echo off\r\necho %*>>"%HAVEN_TEST_CAPTURE%"\r\nexit /b 0\r\n',
@@ -25,6 +27,8 @@ try {
   env[pathKey] = `${binDirectory}${delimiter}${env[pathKey] ?? ''}`;
   env.HAVEN_TEST_CAPTURE = capturePath;
   env.HAVEN_CONFIRM_ACCOUNT_RECOVERY = 'owner-a';
+  env.TEMP = tempWithSpaces;
+  env.TMP = tempWithSpaces;
 
   for (const [script, account] of [
     ['issue-first-device-invitation.mjs', 'owner-a'],
@@ -42,6 +46,7 @@ try {
   assert.equal((captured.match(/--remote/gu) ?? []).length, 2, 'Both scripts must target the remote flag in the mocked CLI call.');
   assert.equal((captured.match(/--file/gu) ?? []).length, 2, 'Both scripts must pass their temporary SQL file.');
   assert.equal((captured.match(/--yes/gu) ?? []).length, 2, 'Both scripts must explicitly pass --yes.');
+  assert.match(captured, /--file\\s+"[^"]+\\.sql"/u, 'SQL paths containing spaces must remain quoted.');
   assert.match(captured, /wrangler/gu);
   console.log('Windows operator smoke test passed; Wrangler was mocked and no Cloudflare account was contacted.');
 } finally {
