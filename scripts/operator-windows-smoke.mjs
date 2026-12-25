@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
+import { tmpdir } from 'node:os';
+
+if (process.platform !== 'win32') {
+  console.log('Windows operator smoke test skipped: this test must run on Windows.');
+  process.exit(0);
+}
+
+const directory = mkdtempSync(join(tmpdir(), 'haven-windows-smoke-'));
+try {
+  const binDirectory = join(directory, 'bin');
+  const capturePath = join(directory, 'captured-args.txt');
+  mkdirSync(binDirectory);
+  writeFileSync(
+    join(binDirectory, 'pnpm.cmd'),
+    '@echo off\r\necho %*>>"%HAVEN_TEST_CAPTURE%"\r\nexit /b 0\r\n',
+    'utf8',
+  );
+
+  const env = {
+    ...process.env,
+    PATH: `${binDirectory}${delimiter}${process.env.PATH ?? ''}`,
+    HAVEN_TEST_CAPTURE: capturePath,
+    HAVEN_CONFIRM_ACCOUNT_RECOVERY: 'owner-a',
+  };
+
+  for (const [script, account] of [
+    ['issue-first-device-invitation.mjs', 'owner-a'],
+    ['recover-account.mjs', 'owner-a'],
+  ]) {
+    const result = spawnSync(
+      process.execPath,
+      [join(process.cwd(), 'scripts', script), account],
+      { cwd: process.cwd(), env, encoding: 'utf8' },
+    );
+    assert.equal(
+      result.status,
+      0,
+      `${script} failed on Windows.\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+    );
+  }
+
+  const captured = readFileSync(capturePath, 'utf8');
+  assert.equal((captured.match(/--remote/gu) ?? []).length, 2, 'Both scripts must target the remote flag in the mocked CLI call.');
+  assert.equal((captured.match(/--file/gu) ?? []).length, 2, 'Both scripts must pass their temporary SQL file.');
+  assert.equal((captured.match(/--yes/gu) ?? []).length, 2, 'Both scripts must explicitly pass --yes.');
+  assert.match(captured, /wrangler/gu);
+  console.log('Windows operator smoke test passed; Wrangler was mocked and no Cloudflare account was contacted.');
+} finally {
+  rmSync(directory, { recursive: true, force: true });
+}
