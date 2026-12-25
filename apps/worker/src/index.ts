@@ -77,7 +77,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 async function readBody(request: Request): Promise<Record<string, unknown> | null> {
   const declaredLength = request.headers.get('Content-Length');
-  if (declaredLength !== null && (!/^\\d+$/u.test(declaredLength) || Number(declaredLength) > 64 * 1024)) {
+  if (declaredLength !== null && (!/^\d+$/u.test(declaredLength) || Number(declaredLength) > 64 * 1024)) {
     return null;
   }
   const reader = request.body?.getReader();
