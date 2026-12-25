@@ -74,7 +74,7 @@ The D1 migrations define accounts, devices, passkey credentials, one-time challe
 2. **M1.2 — Passkey ceremonies:** select and pin the maintained WebAuthn libraries; implement registration and authentication challenge/verification endpoints, D1 challenge persistence, and ceremony security tests.
 3. **M1.3 — Provisioning and device approval:** controlled first-device invite issuance, pending device flow, approval and revocation.
 4. **M1.4 — Sessions and client UX:** secure cookie/session lifecycle, sign-in UI, device list, approval UI and logout.
-5. **M1.5 — Security validation:** automated route and SQLite-backed transaction regression tests cover pairing method, revoked approvers, failed enrollment rollback, fresh passkey step-up, and session rotation. Remaining checks include real D1, real browser WebAuthn, concurrency, rate limits, origin/RP ID, cross-account and session expiry tests; document deployment secrets/bindings without committing values.
+5. **M1.5 — Security validation:** automated route and SQLite-backed transaction regression tests cover pairing method, revoked approvers, failed enrollment rollback, fresh passkey step-up, and session rotation. Remaining checks include real Cloudflare D1 and real browser/platform WebAuthn validation plus production HTTPS origin/RP ID configuration. Automated route tests now cover origin mismatch, invalid RP configuration, cross-account approval, session expiry, request-size limits, rate limiting, and pairing rollback; real D1 concurrency behavior still requires validation.
 
 ## Security acceptance criteria
 
