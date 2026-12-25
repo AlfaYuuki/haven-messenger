@@ -18,16 +18,18 @@ const sql = [
 ].join(' ');
 
 try {
+  const args = [
+    '--filter', '@haven/worker', 'exec', 'wrangler',
+    'd1', 'execute', 'haven-db', '--remote',
+    '--config', 'wrangler.toml', '--command', sql,
+  ];
   if (process.platform === 'win32') {
-    // cmd.exe is required to launch pnpm.cmd on Windows. The SQL is composed
-    // only from a fixed table statement, an allowlisted account ID, hex digest,
-    // and numeric timestamps; quote it as one argument for cmd.exe.
-    const command = `pnpm exec wrangler d1 execute haven-db --remote --command="${sql}"`;
+    // The SQL contains only fixed syntax, an allowlisted account ID, a hex
+    // digest, and numeric timestamps; it contains no double quotes.
+    const command = `pnpm ${args.slice(0, -1).map((value) => value).join(' ')} --command="${sql}"`;
     execFileSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', command], { stdio: 'inherit' });
   } else {
-    execFileSync('pnpm', [
-      'exec', 'wrangler', 'd1', 'execute', 'haven-db', '--remote', '--command', sql,
-    ], { stdio: 'inherit' });
+    execFileSync('pnpm', args, { stdio: 'inherit' });
   }
   console.log('\nOne-time invitation (shown once; share through a private channel):');
   console.log(token);
