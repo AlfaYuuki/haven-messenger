@@ -12,7 +12,7 @@ M1 establishes account identity, passkey authentication, device registration and
 - The only account identifiers are `owner-a` and `owner-b`.
 - The database enforces this allowlist with a CHECK constraint and a unique primary key.
 - Both account rows are seeded by migration. There is no public account-creation endpoint.
-- Initial first-device enrollment is a controlled operator action that issues a short-lived, single-use invitation for one specific account. Invitation secrets are shown only once, stored server-side only as a SHA-256 digest, and never logged.
+- Initial first-device enrollment is a controlled operator action that issues a short-lived, single-use invitation for one specific account. Invitation secrets are shown only once, stored server-side only as a SHA-256 digest, and never logged. The atomic invitation claim is bound to the one pending device that consumes it.
 - Invitation issuance must be an authenticated operator workflow or a controlled local provisioning command. Do not add a public admin endpoint or commit invitation values.
 
 ## Authentication
