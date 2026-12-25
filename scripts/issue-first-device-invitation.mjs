@@ -18,9 +18,17 @@ const sql = [
 ].join(' ');
 
 try {
-  execFileSync('pnpm', [
-    'exec', 'wrangler', 'd1', 'execute', 'haven-db', '--remote', '--command', sql,
-  ], { stdio: 'inherit' });
+  if (process.platform === 'win32') {
+    // cmd.exe is required to launch pnpm.cmd on Windows. The SQL is composed
+    // only from a fixed table statement, an allowlisted account ID, hex digest,
+    // and numeric timestamps; quote it as one argument for cmd.exe.
+    const command = `pnpm exec wrangler d1 execute haven-db --remote --command="${sql}"`;
+    execFileSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', command], { stdio: 'inherit' });
+  } else {
+    execFileSync('pnpm', [
+      'exec', 'wrangler', 'd1', 'execute', 'haven-db', '--remote', '--command', sql,
+    ], { stdio: 'inherit' });
+  }
   console.log('\nOne-time invitation (shown once; share through a private channel):');
   console.log(token);
   console.log('Expires in 60 minutes. The database stores only its SHA-256 digest.');
