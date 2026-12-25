@@ -12,3 +12,12 @@ ALTER TABLE device_authorization_requests
 
 CREATE INDEX IF NOT EXISTS idx_device_requests_approver_status
   ON device_authorization_requests(approved_by_device_id, status, expires_at);
+
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+  bucket_key TEXT PRIMARY KEY,
+  window_start INTEGER NOT NULL,
+  hits INTEGER NOT NULL CHECK (hits >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_window
+  ON auth_rate_limits(window_start);
