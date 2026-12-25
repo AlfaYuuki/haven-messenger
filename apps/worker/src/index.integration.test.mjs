@@ -303,6 +303,7 @@ describe('device enrollment transaction guarantees', () => {
     expect(database.prepare('SELECT revoked_at FROM sessions WHERE token_hash = ?').get(sha256(sessionToken)).revoked_at).not.toBeNull();
     expect(database.prepare('SELECT status FROM device_authorization_requests WHERE id = ?').get(requestId).status).toBe('denied');
     expect(database.prepare('SELECT status FROM devices WHERE id = ?').get(pendingDeviceId).status).toBe('revoked');
+    expect(database.prepare('SELECT COUNT(*) AS total FROM device_pairing_windows WHERE account_id = ?').get('owner-a').total).toBe(0);
   });
 
   it('accepts a synced passkey and records its backup metadata', async () => {
