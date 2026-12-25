@@ -1,13 +1,698 @@
-export interface Env {
-  // Add Cloudflare bindings after the account/resource architecture is validated.
+import {
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  type AuthenticationResponseJSON,
+  type RegistrationResponseJSON,
+} from '@simplewebauthn/server';
+import { createOpaqueToken, sha256Hex } from './auth-crypto';
+
+interface Env {
+  DB: D1Database;
+  RP_ID: string;
+  APP_ORIGIN: string;
+}
+
+interface Session {
+  id: string;
+  account_id: 'owner-a' | 'owner-b';
+  device_id: string;
+  device_label: string;
+}
+
+interface CredentialRow {
+  credential_id: string;
+  device_id: string;
+  account_id: 'owner-a' | 'owner-b';
+  device_status: 'pending' | 'active' | 'revoked';
+  public_key: ArrayBuffer;
+  sign_count: number;
+  transports_json: string;
+  backup_eligible: number;
+  backup_state: number;
+}
+
+const SESSION_COOKIE = '__Host-haven_session';
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const PAIRING_TTL_MS = 10 * 60 * 1000;
+const ACCOUNT_SLOTS = new Set(['owner-a', 'owner-b']);
+
+function json(data: unknown, status = 200, headers: HeadersInit = {}): Response {
+  return Response.json(data, { status, headers });
+}
+
+function parseCookie(request: Request, name: string): string | null {
+  const cookie = request.headers.get('Cookie') ?? '';
+  for (const part of cookie.split(';')) {
+    const [key, ...value] = part.trim().split('=');
+    if (key === name) return value.join('=') || null;
+  }
+  return null;
+}
+
+function cookieHeader(token: string, maxAge: number): string {
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+}
+
+function clearCookie(): string {
+  return `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function readBody(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const value: unknown = await request.json();
+    return isRecord(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function validLabel(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length >= 1 && value.trim().length <= 48;
+}
+
+function validAccount(value: unknown): value is 'owner-a' | 'owner-b' {
+  return typeof value === 'string' && ACCOUNT_SLOTS.has(value);
+}
+
+function originAllowed(request: Request, env: Env): boolean {
+  return request.headers.get('Origin') === env.APP_ORIGIN;
+}
+
+function responseHeaders(request: Request, env: Env): Headers {
+  const headers = new Headers({ 'Cache-Control': 'no-store', 'Pragma': 'no-cache' });
+  if (request.headers.get('Origin') === env.APP_ORIGIN) {
+    headers.set('Access-Control-Allow-Origin', env.APP_ORIGIN);
+    headers.set('Access-Control-Allow-Credentials', 'true');
+    headers.set('Vary', 'Origin');
+  }
+  return headers;
+}
+
+function clientIp(request: Request): string {
+  return request.headers.get('CF-Connecting-IP') ?? 'unknown';
+}
+
+async function rateLimit(
+  env: Env,
+  request: Request,
+  action: string,
+  limit: number,
+  windowMs = 15 * 60 * 1000,
+): Promise<boolean> {
+  const now = Date.now();
+  const windowStart = Math.floor(now / windowMs) * windowMs;
+  const ipDigest = await sha256Hex(clientIp(request));
+  const key = await sha256Hex(`${action}:${ipDigest}`);
+  const result = await env.DB.prepare(
+    `INSERT INTO auth_rate_limits (bucket_key, window_start, hits)
+     VALUES (?, ?, 1)
+     ON CONFLICT(bucket_key) DO UPDATE SET
+       window_start = excluded.window_start,
+       hits = CASE WHEN auth_rate_limits.window_start = excluded.window_start
+                   THEN auth_rate_limits.hits + 1 ELSE 1 END
+     RETURNING hits`,
+  ).bind(key, windowStart).first<{ hits: number }>();
+  return (result?.hits ?? limit + 1) <= limit;
+}
+
+async function saveChallenge(
+  env: Env,
+  challenge: string,
+  purpose: 'registration' | 'authentication',
+  accountId: string | null,
+  deviceId: string | null,
+  contextId: string | null,
+): Promise<void> {
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO auth_challenges
+      (challenge_hash, purpose, account_id, device_id, context_id, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    await sha256Hex(challenge), purpose, accountId, deviceId, contextId,
+    now + CHALLENGE_TTL_MS, now,
+  ).run();
+}
+
+async function claimChallenge(
+  env: Env,
+  challenge: string,
+  purpose: 'registration' | 'authentication',
+  accountId: string | null,
+  deviceId: string | null,
+  contextId: string | null,
+): Promise<boolean> {
+  if (!challenge || challenge.length > 1024) return false;
+  const now = Date.now();
+  const result = await env.DB.prepare(
+    `UPDATE auth_challenges SET consumed_at = ?
+     WHERE challenge_hash = ? AND purpose = ?
+       AND account_id IS ? AND device_id IS ? AND context_id IS ?
+       AND consumed_at IS NULL AND expires_at > ?`,
+  ).bind(
+    now, await sha256Hex(challenge), purpose, accountId, deviceId, contextId, now,
+  ).run();
+  return result.meta.changes === 1;
+}
+
+async function createSession(
+  env: Env,
+  accountId: 'owner-a' | 'owner-b',
+  deviceId: string,
+): Promise<{ token: string; expiresAt: number }> {
+  const token = createOpaqueToken();
+  const now = Date.now();
+  const expiresAt = now + SESSION_TTL_MS;
+  await env.DB.prepare(
+    `INSERT INTO sessions (id, token_hash, account_id, device_id, created_at, expires_at, last_seen_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(crypto.randomUUID(), await sha256Hex(token), accountId, deviceId, now, expiresAt, now).run();
+  return { token, expiresAt };
+}
+
+async function getSession(request: Request, env: Env): Promise<Session | null> {
+  const token = parseCookie(request, SESSION_COOKIE);
+  if (!token) return null;
+  const row = await env.DB.prepare(
+    `SELECT s.id, s.account_id, s.device_id, d.label AS device_label
+     FROM sessions s
+     JOIN devices d ON d.id = s.device_id
+     JOIN accounts a ON a.id = s.account_id
+     WHERE s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+       AND d.status = 'active' AND a.status = 'active'`,
+  ).bind(await sha256Hex(token), Date.now()).first<Session>();
+  if (row) {
+    await env.DB.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?')
+      .bind(Date.now(), row.id).run();
+  }
+  return row ?? null;
+}
+
+async function requireSession(request: Request, env: Env): Promise<Session | Response> {
+  const session = await getSession(request, env);
+  return session ?? json({ error: 'Authentication required.' }, 401);
+}
+
+async function issueSessionResponse(
+  env: Env,
+  accountId: 'owner-a' | 'owner-b',
+  deviceId: string,
+  request: Request,
+  extra: Record<string, unknown> = {},
+): Promise<Response> {
+  const session = await createSession(env, accountId, deviceId);
+  const headers = responseHeaders(request, env);
+  headers.append('Set-Cookie', cookieHeader(session.token, Math.floor(SESSION_TTL_MS / 1000)));
+  return json({ authenticated: true, accountId, expiresAt: session.expiresAt, ...extra }, 200, headers);
+}
+
+async function credentialForId(env: Env, credentialId: string): Promise<CredentialRow | null> {
+  return env.DB.prepare(
+    `SELECT pc.credential_id, pc.device_id, pc.public_key, pc.sign_count,
+            pc.transports_json, pc.backup_eligible, pc.backup_state,
+            d.status AS device_status, d.account_id
+     FROM passkey_credentials pc
+     JOIN devices d ON d.id = pc.device_id
+     JOIN accounts a ON a.id = d.account_id
+     WHERE pc.credential_id = ? AND a.status = 'active'`,
+  ).bind(credentialId).first<CredentialRow>();
+}
+
+function parseTransports(value: string): AuthenticatorTransport[] {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((item): item is AuthenticatorTransport => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+async function bootstrapOptions(request: Request, env: Env): Promise<Response> {
+  if (!await rateLimit(env, request, 'bootstrap-options', 5, 60 * 60 * 1000)) {
+    return json({ error: 'Too many attempts. Try again later.' }, 429);
+  }
+  const body = await readBody(request);
+  if (!body || typeof body.invitation !== 'string' || !validLabel(body.deviceLabel)) {
+    return json({ error: 'Invitation and device label are required.' }, 400);
+  }
+  const invitationHash = await sha256Hex(body.invitation);
+  const invitation = await env.DB.prepare(
+    `SELECT account_id FROM first_device_invitations
+     WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
+  ).bind(invitationHash, Date.now()).first<{ account_id: 'owner-a' | 'owner-b' }>();
+  if (!invitation) return json({ error: 'Invitation is invalid or expired.' }, 400);
+
+  const existing = await env.DB.prepare(
+    `SELECT COUNT(*) AS total FROM devices WHERE account_id = ? AND status = 'active'`,
+  ).bind(invitation.account_id).first<{ total: number }>();
+  if ((existing?.total ?? 0) > 0) return json({ error: 'This account already has an enrolled device.' }, 409);
+
+  const deviceId = crypto.randomUUID();
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO devices (id, account_id, label, status, created_at)
+     VALUES (?, ?, ?, 'pending', ?)`,
+  ).bind(deviceId, invitation.account_id, body.deviceLabel.trim(), now).run();
+
+  const options = await generateRegistrationOptions({
+    rpName: 'HAVEN',
+    rpID: env.RP_ID,
+    userName: invitation.account_id,
+    userDisplayName: invitation.account_id === 'owner-a' ? 'HAVEN Account A' : 'HAVEN Account B',
+    userID: new TextEncoder().encode(invitation.account_id),
+    attestationType: 'none',
+    authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+  });
+  await saveChallenge(env, options.challenge, 'registration', invitation.account_id, deviceId, invitationHash);
+  return json({ options, deviceId }, 200, responseHeaders(request, env));
+}
+
+async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
+  if (!await rateLimit(env, request, 'bootstrap-verify', 8)) {
+    return json({ error: 'Too many attempts. Try again later.' }, 429);
+  }
+  const body = await readBody(request);
+  if (!body || typeof body.invitation !== 'string' || !isRecord(body.response)) {
+    return json({ error: 'Invalid registration request.' }, 400);
+  }
+  const invitationHash = await sha256Hex(body.invitation);
+  const invitation = await env.DB.prepare(
+    `SELECT account_id FROM first_device_invitations
+     WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
+  ).bind(invitationHash, Date.now()).first<{ account_id: 'owner-a' | 'owner-b' }>();
+  if (!invitation) return json({ error: 'Invitation is invalid or expired.' }, 400);
+
+  const response = body.response as unknown as RegistrationResponseJSON;
+  const device = await env.DB.prepare(
+    `SELECT id, label FROM devices WHERE account_id = ? AND status = 'pending'
+     ORDER BY created_at DESC LIMIT 1`,
+  ).bind(invitation.account_id).first<{ id: string; label: string }>();
+  if (!device) return json({ error: 'Registration session expired. Start again.' }, 400);
+
+  const challengeClaimed = await claimChallenge(
+    env, response.response?.clientDataJSON ? await extractChallenge(response.response.clientDataJSON) : '',
+    'registration', invitation.account_id, device.id, invitationHash,
+  );
+  if (!challengeClaimed) return json({ error: 'Registration challenge expired or already used.' }, 400);
+
+  let verification;
+  try {
+    verification = await verifyRegistrationResponse({
+      response,
+      expectedChallenge: async (challenge) => (await sha256Hex(challenge)) ===
+        await challengeDigestForDevice(env, invitation.account_id, device.id, invitationHash),
+      expectedOrigin: env.APP_ORIGIN,
+      expectedRPID: env.RP_ID,
+      requireUserVerification: true,
+    });
+  } catch {
+    return json({ error: 'Passkey registration could not be verified.' }, 400);
+  }
+  if (!verification.verified || !verification.registrationInfo) {
+    return json({ error: 'Passkey registration was not verified.' }, 400);
+  }
+
+  const now = Date.now();
+  const claimedInvite = await env.DB.prepare(
+    `UPDATE first_device_invitations SET used_at = ?
+     WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
+  ).bind(now, invitationHash, now).run();
+  if (claimedInvite.meta.changes !== 1) return json({ error: 'Invitation has already been used.' }, 409);
+
+  const info = verification.registrationInfo;
+  await env.DB.prepare(
+    `INSERT INTO passkey_credentials
+      (credential_id, device_id, public_key, sign_count, transports_json, backup_eligible, backup_state, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    info.credential.id, device.id, info.credential.publicKey, info.credential.counter,
+    JSON.stringify(info.credential.transports ?? []),
+    info.credentialBackedUp ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
+  ).run();
+  await env.DB.prepare(
+    `UPDATE devices SET status = 'active', activated_at = ?
+     WHERE id = ? AND status = 'pending'`,
+  ).bind(now, device.id).run();
+  return issueSessionResponse(env, invitation.account_id, device.id, request, { deviceLabel: device.label });
+}
+
+async function extractChallenge(clientDataJSON: string): Promise<string> {
+  try {
+    const binary = atob(clientDataJSON.replace(/-/gu, '+').replace(/_/gu, '/'));
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { challenge?: unknown };
+    return typeof parsed.challenge === 'string' ? parsed.challenge : '';
+  } catch {
+    return '';
+  }
+}
+
+async function challengeDigestForDevice(
+  env: Env, accountId: string, deviceId: string, contextId: string,
+): Promise<string> {
+  const row = await env.DB.prepare(
+    `SELECT challenge_hash FROM auth_challenges
+     WHERE account_id = ? AND device_id = ? AND context_id = ? AND purpose = 'registration'
+     ORDER BY created_at DESC LIMIT 1`,
+  ).bind(accountId, deviceId, contextId).first<{ challenge_hash: string }>();
+  return row?.challenge_hash ?? '';
+}
+
+async function loginOptions(request: Request, env: Env): Promise<Response> {
+  if (!await rateLimit(env, request, 'login-options', 10)) {
+    return json({ error: 'Too many attempts. Try again later.' }, 429);
+  }
+  const options = await generateAuthenticationOptions({
+    rpID: env.RP_ID,
+    userVerification: 'required',
+    allowCredentials: [],
+  });
+  await saveChallenge(env, options.challenge, 'authentication', null, null, null);
+  return json({ options }, 200, responseHeaders(request, env));
+}
+
+async function loginVerify(request: Request, env: Env): Promise<Response> {
+  if (!await rateLimit(env, request, 'login-verify', 10)) {
+    return json({ error: 'Too many attempts. Try again later.' }, 429);
+  }
+  const body = await readBody(request);
+  if (!body || !isRecord(body.response) || typeof body.response.id !== 'string') {
+    return json({ error: 'Invalid authentication response.' }, 400);
+  }
+  const response = body.response as unknown as AuthenticationResponseJSON;
+  const credential = await credentialForId(env, response.id);
+  if (!credential || credential.device_status !== 'active') {
+    return json({ error: 'Passkey was not recognized.' }, 401);
+  }
+  const challenge = await extractChallenge(response.response?.clientDataJSON ?? '');
+  if (!await claimChallenge(env, challenge, 'authentication', null, null, null)) {
+    return json({ error: 'Authentication challenge expired or already used.' }, 400);
+  }
+
+  let verification;
+  try {
+    verification = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge: async (value) => (await sha256Hex(value)) ===
+        await authenticationChallengeDigest(env, challenge),
+      expectedOrigin: env.APP_ORIGIN,
+      expectedRPID: env.RP_ID,
+      requireUserVerification: true,
+      credential: {
+        id: credential.credential_id,
+        publicKey: new Uint8Array(credential.public_key),
+        counter: credential.sign_count,
+        transports: parseTransports(credential.transports_json),
+      },
+    });
+  } catch {
+    return json({ error: 'Passkey authentication could not be verified.' }, 401);
+  }
+  if (!verification.verified) return json({ error: 'Passkey authentication failed.' }, 401);
+
+  const now = Date.now();
+  await env.DB.prepare(
+    `UPDATE passkey_credentials SET sign_count = ?, backup_state = ?, last_used_at = ?
+     WHERE credential_id = ?`,
+  ).bind(
+    verification.authenticationInfo.newCounter,
+    verification.authenticationInfo.credentialBackedUp ? 1 : 0,
+    now, credential.credential_id,
+  ).run();
+  return issueSessionResponse(env, credential.account_id, credential.device_id, request);
+}
+
+async function authenticationChallengeDigest(env: Env, challenge: string): Promise<string> {
+  const row = await env.DB.prepare(
+    `SELECT challenge_hash FROM auth_challenges
+     WHERE challenge_hash = ? AND purpose = 'authentication'`,
+  ).bind(await sha256Hex(challenge)).first<{ challenge_hash: string }>();
+  return row?.challenge_hash ?? '';
+}
+
+async function createDeviceRequest(request: Request, env: Env): Promise<Response> {
+  if (!await rateLimit(env, request, 'device-request', 5, 60 * 60 * 1000)) {
+    return json({ error: 'Too many pairing attempts. Try again later.' }, 429);
+  }
+  const body = await readBody(request);
+  if (!body || !validAccount(body.accountId) || !validLabel(body.deviceLabel)) {
+    return json({ error: 'Account and device label are required.' }, 400);
+  }
+  const account = await env.DB.prepare(
+    'SELECT id FROM accounts WHERE id = ? AND status = \'active\'',
+  ).bind(body.accountId).first<{ id: string }>();
+  if (!account) return json({ error: 'Account is unavailable.' }, 404);
+
+  const now = Date.now();
+  const deviceId = crypto.randomUUID();
+  const requestId = crypto.randomUUID();
+  const pairingToken = createOpaqueToken();
+  await env.DB.prepare(
+    `INSERT INTO devices (id, account_id, label, status, created_at)
+     VALUES (?, ?, ?, 'pending', ?)`,
+  ).bind(deviceId, body.accountId, body.deviceLabel.trim(), now).run();
+  await env.DB.prepare(
+    `INSERT INTO device_authorization_requests
+      (id, account_id, pending_device_id, pairing_token_hash, status, expires_at, created_at)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+  ).bind(
+    requestId, body.accountId, deviceId, await sha256Hex(pairingToken),
+    now + PAIRING_TTL_MS, now,
+  ).run();
+  return json({ requestId, pairingToken, expiresAt: now + PAIRING_TTL_MS }, 201, responseHeaders(request, env));
+}
+
+async function pairingStatus(request: Request, env: Env): Promise<Response> {
+  const token = new URL(request.url).searchParams.get('token');
+  if (!token) return json({ error: 'Pairing token is required.' }, 400);
+  const row = await env.DB.prepare(
+    `SELECT status, expires_at FROM device_authorization_requests
+     WHERE pairing_token_hash = ?`,
+  ).bind(await sha256Hex(token)).first<{ status: string; expires_at: number }>();
+  if (!row || row.expires_at <= Date.now()) return json({ status: 'expired' });
+  return json({ status: row.status, expiresAt: row.expires_at }, 200, responseHeaders(request, env));
+}
+
+async function listDevices(request: Request, env: Env, session: Session): Promise<Response> {
+  const devices = await env.DB.prepare(
+    `SELECT d.id, d.label, d.status, d.created_at, d.activated_at, d.revoked_at,
+            CASE WHEN d.id = ? THEN 1 ELSE 0 END AS current
+     FROM devices d WHERE d.account_id = ? ORDER BY d.created_at DESC`,
+  ).bind(session.device_id, session.account_id).all();
+  return json({ devices: devices.results }, 200, responseHeaders(request, env));
+}
+
+async function listPendingRequests(request: Request, env: Env, session: Session): Promise<Response> {
+  const rows = await env.DB.prepare(
+    `SELECT r.id, r.pending_device_id, d.label AS device_label, r.created_at, r.expires_at
+     FROM device_authorization_requests r
+     JOIN devices d ON d.id = r.pending_device_id
+     WHERE r.account_id = ? AND r.status = 'pending' AND r.expires_at > ?
+     ORDER BY r.created_at DESC`,
+  ).bind(session.account_id, Date.now()).all();
+  return json({ requests: rows.results }, 200, responseHeaders(request, env));
+}
+
+async function approveDevice(request: Request, env: Env, session: Session): Promise<Response> {
+  const body = await readBody(request);
+  if (!body || typeof body.requestId !== 'string') return json({ error: 'Request ID is required.' }, 400);
+  const now = Date.now();
+  const result = await env.DB.prepare(
+    `UPDATE device_authorization_requests
+     SET status = 'approved', approved_by_device_id = ?, resolved_at = ?
+     WHERE id = ? AND account_id = ? AND status = 'pending' AND expires_at > ?
+       AND EXISTS (
+         SELECT 1 FROM devices approver
+         WHERE approver.id = ? AND approver.account_id = ? AND approver.status = 'active'
+       )`,
+  ).bind(
+    session.device_id, now, body.requestId, session.account_id, now,
+    session.device_id, session.account_id,
+  ).run();
+  if (result.meta.changes !== 1) return json({ error: 'Request is unavailable or cannot be approved by this device.' }, 409);
+  return json({ approved: true }, 200, responseHeaders(request, env));
+}
+
+async function pairingRegistrationOptions(request: Request, env: Env): Promise<Response> {
+  const body = await readBody(request);
+  if (!body || typeof body.pairingToken !== 'string') return json({ error: 'Pairing token is required.' }, 400);
+  const row = await env.DB.prepare(
+    `SELECT r.id, r.account_id, r.pending_device_id, d.label
+     FROM device_authorization_requests r
+     JOIN devices d ON d.id = r.pending_device_id
+     WHERE r.pairing_token_hash = ? AND r.status = 'approved'
+       AND d.status = 'pending' AND r.expires_at > ?`,
+  ).bind(await sha256Hex(body.pairingToken), Date.now()).first<{
+    id: string; account_id: 'owner-a' | 'owner-b'; pending_device_id: string; label: string;
+  }>();
+  if (!row) return json({ error: 'Pairing has not been approved or has expired.' }, 403);
+
+  const options = await generateRegistrationOptions({
+    rpName: 'HAVEN',
+    rpID: env.RP_ID,
+    userName: row.account_id,
+    userDisplayName: row.account_id === 'owner-a' ? 'HAVEN Account A' : 'HAVEN Account B',
+    userID: new TextEncoder().encode(row.account_id),
+    attestationType: 'none',
+    authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+  });
+  await saveChallenge(env, options.challenge, 'registration', row.account_id, row.pending_device_id, row.id);
+  return json({ options }, 200, responseHeaders(request, env));
+}
+
+async function pairingRegistrationVerify(request: Request, env: Env): Promise<Response> {
+  const body = await readBody(request);
+  if (!body || typeof body.pairingToken !== 'string' || !isRecord(body.response)) {
+    return json({ error: 'Invalid pairing registration request.' }, 400);
+  }
+  const row = await env.DB.prepare(
+    `SELECT r.id, r.account_id, r.pending_device_id, d.label
+     FROM device_authorization_requests r
+     JOIN devices d ON d.id = r.pending_device_id
+     WHERE r.pairing_token_hash = ? AND r.status = 'approved' AND d.status = 'pending'`,
+  ).bind(await sha256Hex(body.pairingToken)).first<{
+    id: string; account_id: 'owner-a' | 'owner-b'; pending_device_id: string; label: string;
+  }>();
+  if (!row) return json({ error: 'Pairing request is unavailable.' }, 403);
+
+  const response = body.response as unknown as RegistrationResponseJSON;
+  const challenge = await extractChallenge(response.response?.clientDataJSON ?? '');
+  if (!await claimChallenge(env, challenge, 'registration', row.account_id, row.pending_device_id, row.id)) {
+    return json({ error: 'Registration challenge expired or already used.' }, 400);
+  }
+
+  let verification;
+  try {
+    verification = await verifyRegistrationResponse({
+      response,
+      expectedChallenge: async (value) => (await sha256Hex(value)) ===
+        await challengeDigestForDevice(env, row.account_id, row.pending_device_id, row.id),
+      expectedOrigin: env.APP_ORIGIN,
+      expectedRPID: env.RP_ID,
+      requireUserVerification: true,
+    });
+  } catch {
+    return json({ error: 'Passkey registration could not be verified.' }, 400);
+  }
+  if (!verification.verified || !verification.registrationInfo) {
+    return json({ error: 'Passkey registration was not verified.' }, 400);
+  }
+
+  const now = Date.now();
+  const info = verification.registrationInfo;
+  const deviceUpdate = await env.DB.prepare(
+    `UPDATE devices SET status = 'active', activated_at = ?
+     WHERE id = ? AND account_id = ? AND status = 'pending'
+       AND EXISTS (SELECT 1 FROM device_authorization_requests
+                   WHERE id = ? AND status = 'approved' AND pending_device_id = ?)`,
+  ).bind(now, row.pending_device_id, row.account_id, row.id, row.pending_device_id).run();
+  if (deviceUpdate.meta.changes !== 1) return json({ error: 'Device approval is no longer valid.' }, 409);
+
+  await env.DB.prepare(
+    `INSERT INTO passkey_credentials
+      (credential_id, device_id, public_key, sign_count, transports_json, backup_eligible, backup_state, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).bind(
+    info.credential.id, row.pending_device_id, info.credential.publicKey, info.credential.counter,
+    JSON.stringify(info.credential.transports ?? []),
+    info.credentialBackedUp ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
+  ).run();
+  return issueSessionResponse(env, row.account_id, row.pending_device_id, request, { deviceLabel: row.label });
+}
+
+async function revokeDevice(request: Request, env: Env, session: Session, deviceId: string): Promise<Response> {
+  const target = await env.DB.prepare(
+    `SELECT id, status FROM devices WHERE id = ? AND account_id = ?`,
+  ).bind(deviceId, session.account_id).first<{ id: string; status: string }>();
+  if (!target || target.status !== 'active') return json({ error: 'Device not found or already revoked.' }, 404);
+
+  const count = await env.DB.prepare(
+    `SELECT COUNT(*) AS total FROM devices WHERE account_id = ? AND status = 'active'`,
+  ).bind(session.account_id).first<{ total: number }>();
+  if ((count?.total ?? 0) <= 1) return json({ error: 'The last active device cannot be revoked.' }, 409);
+
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE devices SET status = 'revoked', revoked_at = ? WHERE id = ? AND account_id = ?`)
+      .bind(now, deviceId, session.account_id),
+    env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL')
+      .bind(now, deviceId),
+  ]);
+  const headers = responseHeaders(request, env);
+  if (deviceId === session.device_id) headers.append('Set-Cookie', clearCookie());
+  return json({ revoked: true }, 200, headers);
+}
+
+async function logout(request: Request, env: Env, session: Session): Promise<Response> {
+  const now = Date.now();
+  await env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+    .bind(now, session.id).run();
+  const headers = responseHeaders(request, env);
+  headers.append('Set-Cookie', clearCookie());
+  return json({ loggedOut: true }, 200, headers);
+}
+
+async function logoutAll(request: Request, env: Env, session: Session): Promise<Response> {
+  await env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL')
+    .bind(Date.now(), session.account_id).run();
+  const headers = responseHeaders(request, env);
+  headers.append('Set-Cookie', clearCookie());
+  return json({ loggedOut: true, allSessionsRevoked: true }, 200, headers);
 }
 
 export default {
-  async fetch(request: Request, _env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === '/health' && request.method === 'GET') {
-      return Response.json({ service: 'haven-worker', status: 'ok', stage: 'm0' });
+    const headers = responseHeaders(request, env);
+
+    if (request.method === 'OPTIONS') {
+      if (request.headers.get('Origin') !== env.APP_ORIGIN) return new Response(null, { status: 403 });
+      headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      headers.set('Access-Control-Allow-Headers', 'Content-Type');
+      headers.set('Access-Control-Max-Age', '600');
+      return new Response(null, { status: 204, headers });
     }
-    return Response.json({ error: 'Not found' }, { status: 404 });
+
+    if (url.pathname === '/health' && request.method === 'GET') {
+      return json({ service: 'haven-worker', status: 'ok', stage: 'm1-auth' }, 200, headers);
+    }
+
+    if (request.method === 'POST' && !originAllowed(request, env)) {
+      return json({ error: 'Request origin is not allowed.' }, 403, headers);
+    }
+
+    try {
+      if (url.pathname === '/api/auth/bootstrap/options' && request.method === 'POST') return bootstrapOptions(request, env);
+      if (url.pathname === '/api/auth/bootstrap/verify' && request.method === 'POST') return bootstrapVerify(request, env);
+      if (url.pathname === '/api/auth/login/options' && request.method === 'POST') return loginOptions(request, env);
+      if (url.pathname === '/api/auth/login/verify' && request.method === 'POST') return loginVerify(request, env);
+      if (url.pathname === '/api/devices/requests' && request.method === 'POST') return createDeviceRequest(request, env);
+      if (url.pathname === '/api/devices/requests/status' && request.method === 'GET') return pairingStatus(request, env);
+      if (url.pathname === '/api/devices/requests/registration/options' && request.method === 'POST') return pairingRegistrationOptions(request, env);
+      if (url.pathname === '/api/devices/requests/registration/verify' && request.method === 'POST') return pairingRegistrationVerify(request, env);
+
+      const session = await getSession(request, env);
+      if (url.pathname === '/api/me' && request.method === 'GET') {
+        return session ? json({ accountId: session.account_id, deviceId: session.device_id, deviceLabel: session.device_label }, 200, headers) : json({ error: 'Authentication required.' }, 401, headers);
+      }
+      if (!session) return json({ error: 'Authentication required.' }, 401, headers);
+      if (url.pathname === '/api/auth/logout' && request.method === 'POST') return logout(request, env, session);
+      if (url.pathname === '/api/auth/logout-all' && request.method === 'POST') return logoutAll(request, env, session);
+      if (url.pathname === '/api/devices' && request.method === 'GET') return listDevices(request, env, session);
+      if (url.pathname === '/api/devices/requests' && request.method === 'GET') return listPendingRequests(request, env, session);
+      if (url.pathname === '/api/devices/requests/approve' && request.method === 'POST') return approveDevice(request, env, session);
+      const revokeMatch = url.pathname.match(/^\/api\/devices\/([0-9a-f-]{36})\/revoke$/u);
+      if (revokeMatch && request.method === 'POST') return revokeDevice(request, env, session, revokeMatch[1]!);
+      return json({ error: 'Not found.' }, 404, headers);
+    } catch {
+      return json({ error: 'The request could not be completed.' }, 500, headers);
+    }
   },
 };
