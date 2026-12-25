@@ -470,15 +470,18 @@ async function createDeviceRequest(request: Request, env: Env): Promise<Response
 
 async function pairingStatus(request: Request, env: Env): Promise<Response> {
   if (!await rateLimit(env, request, 'pairing-status', 30)) {
-    return json({ error: 'Too many status checks. Try again shortly.' }, 429);
+    return json({ error: 'Too many status checks. Try again shortly.' }, 429, responseHeaders(request, env));
   }
-  const token = new URL(request.url).searchParams.get('token');
-  if (!token) return json({ error: 'Pairing token is required.' }, 400);
+  const body = await readBody(request);
+  const token = body?.pairingToken;
+  if (typeof token !== 'string' || token.length < 40 || token.length > 256) {
+    return json({ error: 'Pairing token is required.' }, 400, responseHeaders(request, env));
+  }
   const row = await env.DB.prepare(
     `SELECT status, expires_at FROM device_authorization_requests
      WHERE pairing_token_hash = ?`,
   ).bind(await sha256Hex(token)).first<{ status: string; expires_at: number }>();
-  if (!row || row.expires_at <= Date.now()) return json({ status: 'expired' });
+  if (!row || row.expires_at <= Date.now()) return json({ status: 'expired' }, 200, responseHeaders(request, env));
   return json({ status: row.status, expiresAt: row.expires_at }, 200, responseHeaders(request, env));
 }
 
@@ -558,11 +561,12 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
     `SELECT r.id, r.account_id, r.pending_device_id, d.label
      FROM device_authorization_requests r
      JOIN devices d ON d.id = r.pending_device_id
-     WHERE r.pairing_token_hash = ? AND r.status = 'approved' AND d.status = 'pending'`,
-  ).bind(await sha256Hex(body.pairingToken)).first<{
+     WHERE r.pairing_token_hash = ? AND r.status = 'approved'
+       AND r.expires_at > ? AND d.status = 'pending'`,
+  ).bind(await sha256Hex(body.pairingToken), Date.now()).first<{
     id: string; account_id: 'owner-a' | 'owner-b'; pending_device_id: string; label: string;
   }>();
-  if (!row) return json({ error: 'Pairing request is unavailable.' }, 403);
+  if (!row) return json({ error: 'Pairing request is unavailable or expired.' }, 403);
 
   const response = body.response as unknown as RegistrationResponseJSON;
   const challenge = await extractChallenge(response.response?.clientDataJSON ?? '');
