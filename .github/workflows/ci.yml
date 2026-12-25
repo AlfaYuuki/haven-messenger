@@ -13,7 +13,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: pnpm install --no-frozen-lockfile
+      - run: pnpm install --frozen-lockfile
       - run: pnpm audit --audit-level=high
       - name: Apply migrations to local Cloudflare D1
         run: pnpm --filter @haven/worker exec wrangler d1 migrations apply haven-db --local --config wrangler.toml
