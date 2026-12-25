@@ -104,3 +104,12 @@ CI applies the migration set to an isolated local Wrangler D1 database and verif
 ## Passkey portability decision (M1)
 
 M1 accepts both single-device and synced passkeys. Approval authorizes a passkey credential for the account; it does not prove that a credential is confined to one physical device. This is intentional for Web, Android, and desktop compatibility. M2 must introduce separate cryptographic device identity and device-to-device trust before claiming per-physical-device cryptographic isolation. The credential's WebAuthn backup-eligibility and backup-state metadata are retained for future policy and security review.
+
+
+## Pairing-window policy (M1)
+
+A new-device request requires a one-use pairing token created by an already-authorized device after fresh passkey verification. The token expires after 10 minutes, is stored only as a digest, and can create exactly one pending request. The approving device must still be active when the window is opened and when it is consumed. This prevents unauthenticated callers from filling an account's pending-request slots.
+
+## Account recovery (M1)
+
+The operator-only recovery procedure is documented in [M1 deployment](./M1-DEPLOYMENT.md#lost-device-account-recovery). It revokes all devices and sessions for the selected account before allowing first-device enrollment again.
