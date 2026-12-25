@@ -270,9 +270,14 @@ async function bootstrapOptions(request: Request, env: Env): Promise<Response> {
   if (!invitation) return json({ error: 'Invitation is invalid or expired.' }, 400);
 
   const existing = await env.DB.prepare(
-    `SELECT COUNT(*) AS total FROM devices WHERE account_id = ? AND status = 'active'`,
-  ).bind(invitation.account_id).first<{ total: number }>();
-  if ((existing?.total ?? 0) > 0) return json({ error: 'This account already has an enrolled device.' }, 409);
+    `SELECT first_device_enrolled_at FROM accounts WHERE id = ? AND status = 'active'`,
+  ).bind(invitation.account_id).first<{ first_device_enrolled_at: number | null }>();
+  const activeDevice = await env.DB.prepare(
+    `SELECT 1 AS present FROM devices WHERE account_id = ? AND status = 'active' LIMIT 1`,
+  ).bind(invitation.account_id).first<{ present: number }>();
+  if (!existing || existing.first_device_enrolled_at !== null || activeDevice) {
+    return json({ error: 'This account already has an enrolled device.' }, 409);
+  }
 
   const deviceId = crypto.randomUUID();
   const now = Date.now();
@@ -338,26 +343,58 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
   }
 
   const now = Date.now();
-  const claimedInvite = await env.DB.prepare(
-    `UPDATE first_device_invitations SET used_at = ?
-     WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`,
-  ).bind(now, invitationHash, now).run();
-  if (claimedInvite.meta.changes !== 1) return json({ error: 'Invitation has already been used.' }, 409);
-
   const info = verification.registrationInfo;
-  await env.DB.prepare(
-    `INSERT INTO passkey_credentials
-      (credential_id, device_id, public_key, sign_count, transports_json, backup_eligible, backup_state, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(
-    info.credential.id, device.id, info.credential.publicKey, info.credential.counter,
-    JSON.stringify(info.credential.transports ?? []),
-    info.credentialBackedUp ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
-  ).run();
-  await env.DB.prepare(
-    `UPDATE devices SET status = 'active', activated_at = ?
-     WHERE id = ? AND status = 'pending'`,
-  ).bind(now, device.id).run();
+  const enrollment = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE first_device_invitations SET used_at = ?
+       WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
+         AND EXISTS (
+           SELECT 1 FROM accounts
+           WHERE id = ? AND status = 'active' AND first_device_enrolled_at IS NULL
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM devices WHERE account_id = ? AND status = 'active'
+         )`,
+    ).bind(now, invitationHash, now, invitation.account_id, invitation.account_id),
+    env.DB.prepare(
+      `INSERT INTO passkey_credentials
+        (credential_id, device_id, public_key, sign_count, transports_json, backup_eligible, backup_state, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM first_device_invitations
+         WHERE token_hash = ? AND account_id = ? AND used_at = ?
+       )
+         AND EXISTS (
+           SELECT 1 FROM devices
+           WHERE id = ? AND account_id = ? AND status = 'pending'
+         )`,
+    ).bind(
+      info.credential.id, device.id, info.credential.publicKey, info.credential.counter,
+      JSON.stringify(info.credential.transports ?? []),
+      info.credentialBackedUp ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
+      invitationHash, invitation.account_id, now, device.id, invitation.account_id,
+    ),
+    env.DB.prepare(
+      `UPDATE devices SET status = 'active', activated_at = ?
+       WHERE id = ? AND account_id = ? AND status = 'pending'
+         AND EXISTS (SELECT 1 FROM passkey_credentials WHERE device_id = ?)
+         AND EXISTS (
+           SELECT 1 FROM first_device_invitations
+           WHERE token_hash = ? AND account_id = ? AND used_at = ?
+         )`,
+    ).bind(now, device.id, invitation.account_id, device.id, invitationHash, invitation.account_id, now),
+    env.DB.prepare(
+      `UPDATE accounts SET first_device_enrolled_at = ?
+       WHERE id = ? AND first_device_enrolled_at IS NULL
+         AND EXISTS (
+           SELECT 1 FROM devices
+           WHERE id = ? AND account_id = ? AND status = 'active'
+         )`,
+    ).bind(now, invitation.account_id, device.id, invitation.account_id),
+  ]);
+  if (enrollment.some((result) => result.meta.changes !== 1)) {
+    return json({ error: 'First-device enrollment could not be completed. The invitation remains safe to retry if no enrollment committed.' }, 409);
+  }
   return issueSessionResponse(env, invitation.account_id, device.id, request, { deviceLabel: device.label });
 }
 
@@ -453,18 +490,27 @@ async function createDeviceRequest(request: Request, env: Env): Promise<Response
   const deviceId = crypto.randomUUID();
   const requestId = crypto.randomUUID();
   const pairingToken = createOpaqueToken();
-  await env.DB.prepare(
-    `INSERT INTO devices (id, account_id, label, status, created_at)
-     VALUES (?, ?, ?, 'pending', ?)`,
-  ).bind(deviceId, body.accountId, body.deviceLabel.trim(), now).run();
-  await env.DB.prepare(
-    `INSERT INTO device_authorization_requests
-      (id, account_id, pending_device_id, pairing_token_hash, status, expires_at, created_at)
-     VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
-  ).bind(
-    requestId, body.accountId, deviceId, await sha256Hex(pairingToken),
-    now + PAIRING_TTL_MS, now,
-  ).run();
+  const pendingCount = await env.DB.prepare(
+    `SELECT COUNT(*) AS total FROM device_authorization_requests
+     WHERE account_id = ? AND status = 'pending' AND expires_at > ?`,
+  ).bind(body.accountId, now).first<{ total: number }>();
+  if ((pendingCount?.total ?? 0) >= 3) {
+    return json({ error: 'This account already has the maximum number of pending device requests.' }, 429, responseHeaders(request, env));
+  }
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO devices (id, account_id, label, status, created_at)
+       VALUES (?, ?, ?, 'pending', ?)`,
+    ).bind(deviceId, body.accountId, body.deviceLabel.trim(), now),
+    env.DB.prepare(
+      `INSERT INTO device_authorization_requests
+        (id, account_id, pending_device_id, pairing_token_hash, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, 'pending', ?, ?)`,
+    ).bind(
+      requestId, body.accountId, deviceId, await sha256Hex(pairingToken),
+      now + PAIRING_TTL_MS, now,
+    ),
+  ]);
   return json({ requestId, pairingToken, expiresAt: now + PAIRING_TTL_MS }, 201, responseHeaders(request, env));
 }
 
@@ -591,44 +637,97 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
 
   const now = Date.now();
   const info = verification.registrationInfo;
-  const deviceUpdate = await env.DB.prepare(
-    `UPDATE devices SET status = 'active', activated_at = ?
-     WHERE id = ? AND account_id = ? AND status = 'pending'
-       AND EXISTS (SELECT 1 FROM device_authorization_requests
-                   WHERE id = ? AND status = 'approved' AND pending_device_id = ?)`,
-  ).bind(now, row.pending_device_id, row.account_id, row.id, row.pending_device_id).run();
-  if (deviceUpdate.meta.changes !== 1) return json({ error: 'Device approval is no longer valid.' }, 409);
-
-  await env.DB.prepare(
-    `INSERT INTO passkey_credentials
-      (credential_id, device_id, public_key, sign_count, transports_json, backup_eligible, backup_state, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(
-    info.credential.id, row.pending_device_id, info.credential.publicKey, info.credential.counter,
-    JSON.stringify(info.credential.transports ?? []),
-    info.credentialBackedUp ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
-  ).run();
+  const enrollment = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE device_authorization_requests
+       SET consumed_at = ?
+       WHERE id = ? AND account_id = ? AND pending_device_id = ?
+         AND status = 'approved' AND consumed_at IS NULL AND expires_at > ?
+         AND EXISTS (
+           SELECT 1 FROM devices approver
+           WHERE approver.id = device_authorization_requests.approved_by_device_id
+             AND approver.account_id = device_authorization_requests.account_id
+             AND approver.status = 'active'
+         )
+         AND EXISTS (
+           SELECT 1 FROM devices pending
+           WHERE pending.id = device_authorization_requests.pending_device_id
+             AND pending.account_id = device_authorization_requests.account_id
+             AND pending.status = 'pending'
+         )`,
+    ).bind(now, row.id, row.account_id, row.pending_device_id, now),
+    env.DB.prepare(
+      `INSERT INTO passkey_credentials
+        (credential_id, device_id, public_key, sign_count, transports_json, backup_eligible, backup_state, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM device_authorization_requests r
+         JOIN devices approver ON approver.id = r.approved_by_device_id
+         JOIN devices pending ON pending.id = r.pending_device_id
+         WHERE r.id = ? AND r.account_id = ? AND r.pending_device_id = ?
+           AND r.status = 'approved' AND r.consumed_at = ? AND r.expires_at > ?
+           AND approver.status = 'active' AND approver.account_id = r.account_id
+           AND pending.status = 'pending' AND pending.account_id = r.account_id
+       )`,
+    ).bind(
+      info.credential.id, row.pending_device_id, info.credential.publicKey, info.credential.counter,
+      JSON.stringify(info.credential.transports ?? []),
+      info.credentialBackedUp ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
+      row.id, row.account_id, row.pending_device_id, now, now,
+    ),
+    env.DB.prepare(
+      `UPDATE devices SET status = 'active', activated_at = ?
+       WHERE id = ? AND account_id = ? AND status = 'pending'
+         AND EXISTS (SELECT 1 FROM passkey_credentials WHERE device_id = ?)
+         AND EXISTS (
+           SELECT 1 FROM device_authorization_requests
+           WHERE id = ? AND account_id = ? AND pending_device_id = ?
+             AND status = 'approved' AND consumed_at = ? AND expires_at > ?
+         )`,
+    ).bind(now, row.pending_device_id, row.account_id, row.pending_device_id, row.id, row.account_id, row.pending_device_id, now, now),
+  ]);
+  if (enrollment.some((result) => result.meta.changes !== 1)) {
+    return json({ error: 'Device approval is no longer valid or enrollment could not be completed.' }, 409);
+  }
   return issueSessionResponse(env, row.account_id, row.pending_device_id, request, { deviceLabel: row.label });
 }
 
 async function revokeDevice(request: Request, env: Env, session: Session, deviceId: string): Promise<Response> {
-  const target = await env.DB.prepare(
-    `SELECT id, status FROM devices WHERE id = ? AND account_id = ?`,
-  ).bind(deviceId, session.account_id).first<{ id: string; status: string }>();
-  if (!target || target.status !== 'active') return json({ error: 'Device not found or already revoked.' }, 404);
-
-  const count = await env.DB.prepare(
-    `SELECT COUNT(*) AS total FROM devices WHERE account_id = ? AND status = 'active'`,
-  ).bind(session.account_id).first<{ total: number }>();
-  if ((count?.total ?? 0) <= 1) return json({ error: 'The last active device cannot be revoked.' }, 409);
-
   const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare(`UPDATE devices SET status = 'revoked', revoked_at = ? WHERE id = ? AND account_id = ?`)
-      .bind(now, deviceId, session.account_id),
-    env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL')
-      .bind(now, deviceId),
+  const revoked = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE devices SET status = 'revoked', revoked_at = ?
+       WHERE id = ? AND account_id = ? AND status = 'active'
+         AND (SELECT COUNT(*) FROM devices WHERE account_id = ? AND status = 'active') > 1`,
+    ).bind(now, deviceId, session.account_id, session.account_id),
+    env.DB.prepare(
+      `UPDATE sessions SET revoked_at = ?
+       WHERE device_id = ? AND revoked_at IS NULL
+         AND EXISTS (SELECT 1 FROM devices WHERE id = ? AND status = 'revoked')`,
+    ).bind(now, deviceId, deviceId),
+    env.DB.prepare(
+      `UPDATE device_authorization_requests
+       SET status = 'denied', resolved_at = ?
+       WHERE approved_by_device_id = ? AND status = 'approved' AND consumed_at IS NULL
+         AND EXISTS (SELECT 1 FROM devices WHERE id = ? AND status = 'revoked')`,
+    ).bind(now, deviceId, deviceId),
+    env.DB.prepare(
+      `UPDATE device_authorization_requests
+       SET status = 'denied', resolved_at = ?
+       WHERE pending_device_id = ? AND status = 'pending'
+         AND EXISTS (SELECT 1 FROM devices WHERE id = ? AND status = 'revoked')`,
+    ).bind(now, deviceId, deviceId),
+    env.DB.prepare(
+      `UPDATE devices SET status = 'revoked', revoked_at = ?
+       WHERE status = 'pending' AND id IN (
+         SELECT pending_device_id FROM device_authorization_requests
+         WHERE approved_by_device_id = ? AND status = 'denied' AND consumed_at IS NULL
+       )`,
+    ).bind(now, deviceId),
   ]);
+  if (revoked[0]?.meta.changes !== 1) {
+    return json({ error: 'Device not found, already revoked, or it is the last active device.' }, 409);
+  }
   const headers = responseHeaders(request, env);
   if (deviceId === session.device_id) headers.append('Set-Cookie', clearCookie());
   return json({ revoked: true }, 200, headers);
@@ -644,8 +743,20 @@ async function logout(request: Request, env: Env, session: Session): Promise<Res
 }
 
 async function logoutAll(request: Request, env: Env, session: Session): Promise<Response> {
-  await env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL')
-    .bind(Date.now(), session.account_id).run();
+  const now = Date.now();
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE device_authorization_requests SET status = 'denied', resolved_at = ?
+       WHERE account_id = ? AND status IN ('pending', 'approved') AND consumed_at IS NULL`,
+    ).bind(now, session.account_id),
+    env.DB.prepare(
+      `UPDATE devices SET status = 'revoked', revoked_at = ?
+       WHERE account_id = ? AND status = 'pending'`,
+    ).bind(now, session.account_id),
+    env.DB.prepare(
+      'UPDATE sessions SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL',
+    ).bind(now, session.account_id),
+  ]);
   const headers = responseHeaders(request, env);
   headers.append('Set-Cookie', clearCookie());
   return json({ loggedOut: true, allSessionsRevoked: true }, 200, headers);
@@ -681,7 +792,7 @@ export default {
       if (url.pathname === '/api/auth/login/options' && request.method === 'POST') return loginOptions(request, env);
       if (url.pathname === '/api/auth/login/verify' && request.method === 'POST') return loginVerify(request, env);
       if (url.pathname === '/api/devices/requests' && request.method === 'POST') return createDeviceRequest(request, env);
-      if (url.pathname === '/api/devices/requests/status' && request.method === 'GET') return pairingStatus(request, env);
+      if (url.pathname === '/api/devices/requests/status' && request.method === 'POST') return pairingStatus(request, env);
       if (url.pathname === '/api/devices/requests/registration/options' && request.method === 'POST') return pairingRegistrationOptions(request, env);
       if (url.pathname === '/api/devices/requests/registration/verify' && request.method === 'POST') return pairingRegistrationVerify(request, env);
 
