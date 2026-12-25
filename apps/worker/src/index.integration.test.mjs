@@ -224,6 +224,9 @@ describe('device enrollment transaction guarantees', () => {
       `INSERT INTO devices (id, account_id, label, status, created_at, activated_at)
        VALUES (?, 'owner-a', 'Old tablet', 'active', ?, ?)`,
     ).run(targetId, now, now);
+    database.prepare(
+      'UPDATE device_authorization_requests SET approved_by_device_id = ? WHERE id = ?',
+    ).run(targetId, requestId);
     seedSession(database);
     const response = await getStepUpAssertion(env, `revoke:${targetId}`);
 
@@ -241,8 +244,57 @@ describe('device enrollment transaction guarantees', () => {
     expect(result.status).toBe(200);
     expect(result.headers.get('Set-Cookie')).toContain('__Host-haven_session=');
     expect(database.prepare('SELECT status FROM devices WHERE id = ?').get(targetId).status).toBe('revoked');
+    expect(database.prepare('SELECT status FROM device_authorization_requests WHERE id = ?').get(requestId).status).toBe('denied');
+    expect(database.prepare('SELECT status FROM devices WHERE id = ?').get(pendingDeviceId).status).toBe('revoked');
     expect(database.prepare('SELECT revoked_at FROM sessions WHERE token_hash = ?').get(sha256(sessionToken)).revoked_at).not.toBeNull();
     expect(database.prepare('SELECT COUNT(*) AS total FROM sessions WHERE account_id = ? AND revoked_at IS NULL').get('owner-a').total).toBe(1);
+  });
+
+  it('does not approve a request when the comparison code does not match', async () => {
+    database.prepare(
+      `UPDATE device_authorization_requests
+       SET status = 'pending', approved_by_device_id = NULL, resolved_at = NULL, consumed_at = NULL
+       WHERE id = ?`,
+    ).run(requestId);
+    seedSession(database);
+    const response = await getStepUpAssertion(env, `approve:${requestId}`);
+
+    const approveRequest = new Request('http://localhost:8787/api/devices/requests/approve', {
+      method: 'POST',
+      headers: {
+        Origin: 'http://localhost:8787',
+        Cookie: `__Host-haven_session=${sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ requestId, pairingCode: 'ZZZZZZZZ', response }),
+    });
+    const result = await worker.fetch(approveRequest, env);
+
+    expect(result.status).toBe(409);
+    expect(database.prepare('SELECT status FROM device_authorization_requests WHERE id = ?').get(requestId).status).toBe('pending');
+    expect(database.prepare('SELECT revoked_at FROM sessions WHERE token_hash = ?').get(sha256(sessionToken)).revoked_at).toBeNull();
+  });
+
+  it('logout-all revokes sessions and invalidates outstanding approvals', async () => {
+    seedSession(database);
+    const response = await getStepUpAssertion(env, 'logout-all');
+
+    const logoutRequest = new Request('http://localhost:8787/api/auth/logout-all', {
+      method: 'POST',
+      headers: {
+        Origin: 'http://localhost:8787',
+        Cookie: `__Host-haven_session=${sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ response }),
+    });
+    const result = await worker.fetch(logoutRequest, env);
+
+    expect(result.status).toBe(200);
+    expect(result.headers.get('Set-Cookie')).toContain('Max-Age=0');
+    expect(database.prepare('SELECT revoked_at FROM sessions WHERE token_hash = ?').get(sha256(sessionToken)).revoked_at).not.toBeNull();
+    expect(database.prepare('SELECT status FROM device_authorization_requests WHERE id = ?').get(requestId).status).toBe('denied');
+    expect(database.prepare('SELECT status FROM devices WHERE id = ?').get(pendingDeviceId).status).toBe('revoked');
   });
 
   it('refuses enrollment if the approving device is revoked after registration options are issued', async () => {
