@@ -377,7 +377,7 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
   const backupState = info.credentialBackedUp ? 1 : 0;
   const enrollment = await env.DB.batch([
     env.DB.prepare(
-      `UPDATE first_device_invitations SET used_at = ?
+      `UPDATE first_device_invitations SET used_at = ?, used_by_device_id = ?
        WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
          AND EXISTS (
            SELECT 1 FROM accounts
@@ -386,14 +386,14 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
          AND NOT EXISTS (
            SELECT 1 FROM devices WHERE account_id = ? AND status = 'active'
          )`,
-    ).bind(now, invitationHash, now, invitation.account_id, invitation.account_id),
+    ).bind(now, device.id, invitationHash, now, invitation.account_id, invitation.account_id),
     env.DB.prepare(
       `INSERT INTO passkey_credentials
         (credential_id, device_id, public_key, sign_count, transports_json, backup_eligible, backup_state, created_at)
        SELECT ?, ?, ?, ?, ?, ?, ?, ?
        WHERE EXISTS (
          SELECT 1 FROM first_device_invitations
-         WHERE token_hash = ? AND account_id = ? AND used_at = ?
+         WHERE token_hash = ? AND account_id = ? AND used_at = ? AND used_by_device_id = ?
        )
          AND EXISTS (
            SELECT 1 FROM devices
@@ -403,7 +403,7 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
       info.credential.id, device.id, info.credential.publicKey, info.credential.counter,
       JSON.stringify(info.credential.transports ?? []),
       backupEligible, backupState, now,
-      invitationHash, invitation.account_id, now, device.id, invitation.account_id,
+      invitationHash, invitation.account_id, now, device.id, invitation.account_id, device.id,
     ),
     env.DB.prepare(
       `UPDATE devices SET status = 'active', activated_at = ?
@@ -411,9 +411,9 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
          AND EXISTS (SELECT 1 FROM passkey_credentials WHERE device_id = ?)
          AND EXISTS (
            SELECT 1 FROM first_device_invitations
-           WHERE token_hash = ? AND account_id = ? AND used_at = ?
+           WHERE token_hash = ? AND account_id = ? AND used_at = ? AND used_by_device_id = ?
          )`,
-    ).bind(now, device.id, invitation.account_id, device.id, invitationHash, invitation.account_id, now),
+    ).bind(now, device.id, invitation.account_id, device.id, invitationHash, invitation.account_id, now, device.id),
     env.DB.prepare(
       `UPDATE accounts SET first_device_enrolled_at = ?
        WHERE id = ? AND first_device_enrolled_at IS NULL
@@ -560,34 +560,46 @@ async function createDeviceRequest(request: Request, env: Env): Promise<Response
   const requestId = crypto.randomUUID();
   const pairingToken = createOpaqueToken();
   const pairingCode = createPairingCode();
-  const consumed = await env.DB.prepare(
-    `UPDATE device_pairing_windows SET used_by_request_id = ?
-     WHERE id = ? AND used_by_request_id IS NULL AND expires_at > ?
-       AND EXISTS (
-         SELECT 1 FROM devices opener
-         WHERE opener.id = device_pairing_windows.opened_by_device_id
-           AND opener.account_id = device_pairing_windows.account_id
-           AND opener.status = 'active'
-       )
-     RETURNING id`,
-  ).bind(requestId, window.id, now).first<{ id: string }>();
-  if (!consumed) return json({ error: 'Pairing window was already used or revoked.' }, 409, responseHeaders(request, env));
-
-  await env.DB.batch([
+  const expiresAt = now + PAIRING_TTL_MS;
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE device_pairing_windows SET used_by_request_id = ?
+       WHERE id = ? AND used_by_request_id IS NULL AND expires_at > ?
+         AND EXISTS (
+           SELECT 1 FROM devices opener
+           WHERE opener.id = device_pairing_windows.opened_by_device_id
+             AND opener.account_id = device_pairing_windows.account_id
+             AND opener.status = 'active'
+         )`,
+    ).bind(requestId, window.id, now),
     env.DB.prepare(
       `INSERT INTO devices (id, account_id, label, status, created_at)
-       VALUES (?, ?, ?, 'pending', ?)`,
-    ).bind(deviceId, window.account_id, body.deviceLabel.trim(), now),
+       SELECT ?, ?, ?, 'pending', ?
+       WHERE EXISTS (
+         SELECT 1 FROM device_pairing_windows
+         WHERE id = ? AND used_by_request_id = ? AND expires_at > ?
+       )`,
+    ).bind(deviceId, window.account_id, body.deviceLabel.trim(), now, window.id, requestId, now),
     env.DB.prepare(
       `INSERT INTO device_authorization_requests
         (id, account_id, pending_device_id, pairing_token_hash, verification_code_hash, status, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
+       SELECT ?, ?, ?, ?, ?, 'pending', ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM devices WHERE id = ? AND account_id = ? AND status = 'pending'
+       )
+         AND EXISTS (
+           SELECT 1 FROM device_pairing_windows
+           WHERE id = ? AND used_by_request_id = ? AND expires_at > ?
+         )`,
     ).bind(
       requestId, window.account_id, deviceId, await sha256Hex(pairingToken), await sha256Hex(pairingCode),
-      now + PAIRING_TTL_MS, now,
+      expiresAt, now, deviceId, window.account_id, window.id, requestId, now,
     ),
   ]);
-  return json({ requestId, pairingToken, pairingCode, expiresAt: now + PAIRING_TTL_MS }, 201, responseHeaders(request, env));
+  if (results.some((result) => result.meta.changes !== 1)) {
+    return json({ error: 'Pairing window was already used, revoked, or could not be consumed.' }, 409, responseHeaders(request, env));
+  }
+  return json({ requestId, pairingToken, pairingCode, expiresAt }, 201, responseHeaders(request, env));
 }
 
 async function pairingStatus(request: Request, env: Env): Promise<Response> {
