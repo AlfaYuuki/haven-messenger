@@ -9,6 +9,12 @@
     "test": "pnpm --filter @haven/shared test && pnpm --filter @haven/client test && pnpm --filter @haven/worker test",
     "typecheck": "pnpm --filter @haven/shared typecheck && pnpm --filter @haven/client typecheck && pnpm --filter @haven/worker typecheck"
   },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "workerd"
+    ]
+  },
   "devDependencies": {
     "typescript": "^5.7.3",
     "vitest": "5.1.2"
