@@ -26,7 +26,7 @@ try {
   if (process.platform === 'win32') {
     // The SQL contains only fixed syntax, an allowlisted account ID, a hex
     // digest, and numeric timestamps; it contains no double quotes.
-    const command = `pnpm ${args.slice(0, -1).map((value) => value).join(' ')} --command="${sql}"`;
+    const command = `pnpm ${args.slice(0, -2).join(' ')} --command="${sql}"`;
     execFileSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', command], { stdio: 'inherit' });
   } else {
     execFileSync('pnpm', args, { stdio: 'inherit' });
