@@ -504,42 +504,86 @@ async function loginVerify(request: Request, env: Env): Promise<Response> {
   return issueSessionResponse(env, credential.account_id, credential.device_id, request);
 }
 
+async function createPairingWindow(request: Request, env: Env, session: Session): Promise<Response> {
+  if (!await rateLimit(env, request, 'pairing-window-open', 5, 60 * 60 * 1000)) {
+    return json({ error: 'Too many pairing windows. Try again later.' }, 429, responseHeaders(request, env));
+  }
+  const body = await readBody(request);
+  if (!body || !isRecord(body.response)) {
+    return json({ error: 'Fresh passkey verification is required.' }, 400, responseHeaders(request, env));
+  }
+  if (!await verifyStepUp(env, session, 'pairing-window', body.response)) {
+    return json({ error: 'Fresh passkey verification failed. No pairing window was opened.' }, 401, responseHeaders(request, env));
+  }
+  const token = createOpaqueToken();
+  const now = Date.now();
+  const expiresAt = now + PAIRING_TTL_MS;
+  await env.DB.prepare(
+    `INSERT INTO device_pairing_windows
+      (id, account_id, opened_by_device_id, token_hash, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).bind(crypto.randomUUID(), session.account_id, session.device_id, await sha256Hex(token), expiresAt, now).run();
+  return json({ pairingWindowToken: token, expiresAt }, 201, responseHeaders(request, env));
+}
+
 async function createDeviceRequest(request: Request, env: Env): Promise<Response> {
   if (!await rateLimit(env, request, 'device-request', 5, 60 * 60 * 1000)) {
     return json({ error: 'Too many pairing attempts. Try again later.' }, 429);
   }
   const body = await readBody(request);
-  if (!body || !validAccount(body.accountId) || !validLabel(body.deviceLabel)) {
-    return json({ error: 'Account and device label are required.' }, 400);
-  }
-  const account = await env.DB.prepare(
-    'SELECT id FROM accounts WHERE id = ? AND status = \'active\'',
-  ).bind(body.accountId).first<{ id: string }>();
-  if (!account) return json({ error: 'Account is unavailable.' }, 404);
+  if (
+    !body || typeof body.pairingWindowToken !== 'string' ||
+    body.pairingWindowToken.length < 40 || body.pairingWindowToken.length > 256 ||
+    !validLabel(body.deviceLabel)
+  ) return json({ error: 'A valid pairing window token and device label are required.' }, 400);
 
   const now = Date.now();
+  const window = await env.DB.prepare(
+    `SELECT w.id, w.account_id
+     FROM device_pairing_windows w
+     JOIN devices opener ON opener.id = w.opened_by_device_id
+       AND opener.account_id = w.account_id AND opener.status = 'active'
+     JOIN accounts a ON a.id = w.account_id AND a.status = 'active'
+     WHERE w.token_hash = ? AND w.used_by_request_id IS NULL AND w.expires_at > ?`,
+  ).bind(await sha256Hex(body.pairingWindowToken), now).first<{ id: string; account_id: 'owner-a' | 'owner-b' }>();
+  if (!window) return json({ error: 'Pairing window is invalid, expired, or already used.' }, 403, responseHeaders(request, env));
+
+  const pendingCount = await env.DB.prepare(
+    `SELECT COUNT(*) AS total FROM device_authorization_requests
+     WHERE account_id = ? AND status = 'pending' AND expires_at > ?`,
+  ).bind(window.account_id, now).first<{ total: number }>();
+  if ((pendingCount?.total ?? 0) >= 3) {
+    return json({ error: 'This account already has the maximum number of pending device requests.' }, 429, responseHeaders(request, env));
+  }
+
   const deviceId = crypto.randomUUID();
   const requestId = crypto.randomUUID();
   const pairingToken = createOpaqueToken();
   const pairingCode = createPairingCode();
-  const pendingCount = await env.DB.prepare(
-    `SELECT COUNT(*) AS total FROM device_authorization_requests
-     WHERE account_id = ? AND status = 'pending' AND expires_at > ?`,
-  ).bind(body.accountId, now).first<{ total: number }>();
-  if ((pendingCount?.total ?? 0) >= 3) {
-    return json({ error: 'This account already has the maximum number of pending device requests.' }, 429, responseHeaders(request, env));
-  }
+  const consumed = await env.DB.prepare(
+    `UPDATE device_pairing_windows SET used_by_request_id = ?
+     WHERE id = ? AND used_by_request_id IS NULL AND expires_at > ?
+       AND EXISTS (
+         SELECT 1 FROM devices opener
+         WHERE opener.id = device_pairing_windows.opened_by_device_id
+           AND opener.account_id = device_pairing_windows.account_id
+           AND opener.status = 'active'
+       )
+     RETURNING id`,
+  ).bind(requestId, window.id, now).first<{ id: string }>();
+  if (!consumed) return json({ error: 'Pairing window was already used or revoked.' }, 409, responseHeaders(request, env));
+
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO devices (id, account_id, label, status, created_at)
        VALUES (?, ?, ?, 'pending', ?)`,
-    ).bind(deviceId, body.accountId, body.deviceLabel.trim(), now),
+    ).bind(deviceId, window.account_id, body.deviceLabel.trim(), now),
     env.DB.prepare(
       `INSERT INTO device_authorization_requests
         (id, account_id, pending_device_id, pairing_token_hash, verification_code_hash, status, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
     ).bind(
-      requestId, body.accountId, deviceId, await sha256Hex(pairingToken), await sha256Hex(pairingCode),
+      requestId, window.account_id, deviceId, await sha256Hex(pairingToken), await sha256Hex(pairingCode),
       now + PAIRING_TTL_MS, now,
     ),
   ]);
@@ -591,7 +635,7 @@ async function stepUpOptions(request: Request, env: Env, session: Session): Prom
   const contextId = body?.contextId;
   if (
     typeof contextId !== 'string' || contextId.length > 128 ||
-    !(contextId === 'logout-all' || /^approve:[0-9a-f-]{36}$/u.test(contextId) || /^revoke:[0-9a-f-]{36}$/u.test(contextId))
+    !(contextId === 'logout-all' || contextId === 'pairing-window' || /^approve:[0-9a-f-]{36}$/u.test(contextId) || /^revoke:[0-9a-f-]{36}$/u.test(contextId))
   ) return json({ error: 'Invalid step-up action.' }, 400, responseHeaders(request, env));
 
   const credential = await env.DB.prepare(
@@ -1056,6 +1100,7 @@ export default {
       if (url.pathname === '/api/devices/requests' && request.method === 'GET') return await listPendingRequests(request, env, session);
       if (url.pathname === '/api/devices/requests/approve' && request.method === 'POST') return await approveDevice(request, env, session);
       if (url.pathname === '/api/devices/requests/deny' && request.method === 'POST') return await denyDeviceRequest(request, env, session);
+      if (url.pathname === '/api/devices/pairing-window' && request.method === 'POST') return await createPairingWindow(request, env, session);
       const revokeMatch = url.pathname.match(/^\/api\/devices\/([0-9a-f-]{36})\/revoke$/u);
       if (revokeMatch && request.method === 'POST') return await revokeDevice(request, env, session, revokeMatch[1]!);
       if ((request.method === 'GET' || request.method === 'HEAD') && !url.pathname.startsWith('/api/')) {
