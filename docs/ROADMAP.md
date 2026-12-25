@@ -19,9 +19,11 @@
 - [x] Additional-device approval and revocation UI
 - [x] Atomic enrollment/revocation hardening and approval invalidation
 - [x] Synced and device-bound passkey support, comparison code, and fresh passkey step-up
-- [x] Automated route and SQLite-backed transaction regression tests
+- [x] Automated route and SQLite-backed transaction regression tests, including origin, cross-account, session-expiry, request-size, and pairing rollback cases
+- [x] Sequential D1 migration ordering and local Wrangler D1 migration smoke-test coverage
 - [ ] Complete hosted CI validation on the final remediation head
-- [ ] Run full local Worker/D1 integration and browser WebAuthn tests
+- [ ] Run native Windows provisioning/recovery script smoke tests
+- [ ] Run full local Worker/D1 integration and real browser/platform WebAuthn tests
 - [ ] Validate against a configured HTTPS origin and real D1 before production
 
 ## M2 — Cryptographic foundation
