@@ -1,6 +1,9 @@
 name = "haven-worker"
 main = "src/index.ts"
 keep_vars = true
+
+[triggers]
+crons = ["0 * * * *"]
 compatibility_date = "2026-12-25"
 
 [[d1_databases]]
