@@ -1,0 +1,3 @@
+# Local-only development values. Copy to apps/worker/.dev.vars.
+RP_ID=localhost
+APP_ORIGIN=http://localhost:5173
