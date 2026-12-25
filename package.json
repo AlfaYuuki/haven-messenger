@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "pnpm --filter @haven/client dev",
     "build": "pnpm --filter @haven/shared build && pnpm --filter @haven/client build",
-    "test": "pnpm --filter @haven/shared test && pnpm --filter @haven/client test",
+    "test": "pnpm --filter @haven/shared test && pnpm --filter @haven/client test && pnpm --filter @haven/worker test",
     "typecheck": "pnpm --filter @haven/shared typecheck && pnpm --filter @haven/client typecheck && pnpm --filter @haven/worker typecheck"
   },
   "devDependencies": {
