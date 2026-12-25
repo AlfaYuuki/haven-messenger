@@ -47,12 +47,12 @@ try {
   const args = [
     '--filter', '@haven/worker', 'exec', 'wrangler',
     'd1', 'execute', 'haven-db', '--remote',
-    '--config', 'wrangler.toml', '--file', sqlPath,
+    '--config', 'wrangler.toml', '--file', sqlPath, '--yes',
   ];
   if (process.platform === 'win32') {
     const quote = (value) => `"${String(value).replaceAll('"', '""')}"`;
     const command = `pnpm ${args.map(quote).join(' ')}`;
-    execFileSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', command], { stdio: 'inherit' });
+    execFileSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', command], { stdio: 'inherit', windowsVerbatimArguments: true });
   } else {
     execFileSync('pnpm', args, { stdio: 'inherit' });
   }
