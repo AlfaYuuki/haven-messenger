@@ -19,7 +19,31 @@ describe('authentication crypto helpers', () => {
     await expect(consumeChallenge(db, 'challenge-value', 'registration', 1234)).resolves.toBe(true);
     expect(prepare.mock.calls[0]?.[0]).toContain('consumed_at IS NULL');
     expect(prepare.mock.calls[0]?.[0]).toContain('expires_at > ?');
-    expect(bind).toHaveBeenCalledWith(1234, await sha256Hex('challenge-value'), 'registration', 1234);
+    expect(bind).toHaveBeenCalledWith(1234, await sha256Hex('challenge-value'), 'registration', null, null, null, 1234);
+  });
+  it('binds challenge claims to the account, device, and ceremony context', async () => {
+    const run = vi.fn().mockResolvedValue({ meta: { changes: 1 } });
+    const bind = vi.fn().mockReturnValue({ run });
+    const db = { prepare: vi.fn().mockReturnValue({ bind }) };
+    await expect(consumeChallenge(
+      db,
+      'device-approval-challenge',
+      'device-approval',
+      4321,
+      { accountId: 'owner-a', deviceId: 'device-1', contextId: 'approve:request-1' },
+    )).resolves.toBe(true);
+    expect(db.prepare.mock.calls[0]?.[0]).toContain('account_id IS ?');
+    expect(db.prepare.mock.calls[0]?.[0]).toContain('device_id IS ?');
+    expect(db.prepare.mock.calls[0]?.[0]).toContain('context_id IS ?');
+    expect(bind).toHaveBeenCalledWith(
+      4321,
+      await sha256Hex('device-approval-challenge'),
+      'device-approval',
+      'owner-a',
+      'device-1',
+      'approve:request-1',
+      4321,
+    );
   });
   it('rejects replayed or expired challenges when D1 changes no row', async () => {
     const run = vi.fn().mockResolvedValue({ meta: { changes: 0 } });
