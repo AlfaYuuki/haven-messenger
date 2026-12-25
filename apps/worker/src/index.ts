@@ -390,7 +390,7 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
     ).bind(
       info.credential.id, device.id, info.credential.publicKey, info.credential.counter,
       JSON.stringify(info.credential.transports ?? []),
-      info.credentialDeviceType === 'multiDevice' ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
+      0, info.credentialBackedUp ? 1 : 0, now,
       invitationHash, invitation.account_id, now, device.id, invitation.account_id,
     ),
     env.DB.prepare(
@@ -813,7 +813,7 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
     ).bind(
       info.credential.id, row.pending_device_id, info.credential.publicKey, info.credential.counter,
       JSON.stringify(info.credential.transports ?? []),
-      info.credentialDeviceType === 'multiDevice' ? 1 : 0, info.credentialBackedUp ? 1 : 0, now,
+      0, info.credentialBackedUp ? 1 : 0, now,
       row.id, row.account_id, row.pending_device_id, now, now,
     ),
     env.DB.prepare(
