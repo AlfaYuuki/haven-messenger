@@ -245,9 +245,9 @@ describe('device enrollment transaction guarantees', () => {
     expect(database.prepare('SELECT COUNT(*) AS total FROM sessions WHERE account_id = ? AND revoked_at IS NULL').get('owner-a').total).toBe(1);
   });
 
-  it('refuses enrollment if the approving device has been revoked', async () => {
-    database.prepare(`UPDATE devices SET status = 'revoked', revoked_at = ? WHERE id = ?`).run(Date.now(), approverId);
+  it('refuses enrollment if the approving device is revoked after registration options are issued', async () => {
     const response = await beginRegistration();
+    database.prepare(`UPDATE devices SET status = 'revoked', revoked_at = ? WHERE id = ?`).run(Date.now(), approverId);
 
     const verifyRequest = new Request('http://localhost:8787/api/devices/requests/registration/verify', {
       method: 'POST',
