@@ -191,6 +191,32 @@ describe('device enrollment transaction guarantees', () => {
     return makeRegistrationResponse('pairing-registration-challenge');
   }
 
+  it('rate-limits repeated passkey login challenge requests', async () => {
+    let challengeNumber = 0;
+    mockedWebAuthn.generateAuthenticationOptions.mockImplementation(async () => ({
+      challenge: `login-rate-limit-${++challengeNumber}`,
+    }));
+    const requestLoginOptions = () => worker.fetch(new Request('http://localhost:8787/api/auth/login/options', {
+      method: 'POST',
+      headers: { Origin: 'http://localhost:8787', 'Content-Type': 'application/json' },
+      body: '{}',
+    }), env);
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const result = await requestLoginOptions();
+      expect(result.status).toBe(200);
+    }
+    const limited = await requestLoginOptions();
+    expect(limited.status).toBe(429);
+    expect(database.prepare('SELECT hits FROM auth_rate_limits').get().hits).toBe(11);
+  });
+
+  it('rejects an invalid WebAuthn relying-party configuration', async () => {
+    const invalidEnv = { ...env, RP_ID: 'not-the-origin.example' };
+    const result = await worker.fetch(new Request('http://localhost:8787/health'), invalidEnv);
+    expect(result.status).toBe(503);
+  });
+
   it('rejects state-changing requests from an untrusted origin', async () => {
     const request = new Request('http://localhost:8787/api/auth/login/options', {
       method: 'POST',
