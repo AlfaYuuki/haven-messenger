@@ -94,3 +94,8 @@ The D1 migrations define accounts, devices, passkey credentials, one-time challe
 ## Explicitly deferred
 
 E2EE identity keys, device-to-device cryptographic verification, secure key transfer, recovery of E2EE keys, message encryption, and calls belong to M2 and later. M1 must not claim these properties.
+
+
+### Local D1 CI smoke test
+
+CI applies the migration set to an isolated local Wrangler D1 database and verifies that exactly two fixed account slots are seeded. This validates Wrangler's local D1 migration path, but it does not replace production D1 validation or full Worker-runtime tests.
