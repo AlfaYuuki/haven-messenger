@@ -675,27 +675,67 @@ async function approveDevice(request: Request, env: Env, session: Session): Prom
   }
 
   const now = Date.now();
-  const result = await env.DB.prepare(
-    `UPDATE device_authorization_requests
-     SET status = 'approved', approved_by_device_id = ?, resolved_at = ?
-     WHERE id = ? AND account_id = ? AND status = 'pending' AND expires_at > ?
-       AND consumed_at IS NULL AND verification_code_hash = ?
-       AND EXISTS (
-         SELECT 1 FROM devices approver
-         WHERE approver.id = ? AND approver.account_id = ? AND approver.status = 'active'
-       )
-       AND EXISTS (
-         SELECT 1 FROM devices pending
-         WHERE pending.id = device_authorization_requests.pending_device_id
-           AND pending.account_id = device_authorization_requests.account_id
-           AND pending.status = 'pending'
-       )`,
-  ).bind(
-    session.device_id, now, body.requestId, session.account_id, now,
-    await sha256Hex(body.pairingCode), session.device_id, session.account_id,
-  ).run();
-  if (result.meta.changes !== 1) return json({ error: 'Request is unavailable, code does not match, or this device cannot approve it.' }, 409, responseHeaders(request, env));
-  return json({ approved: true }, 200, responseHeaders(request, env));
+  const expiresAt = now + SESSION_TTL_MS;
+  const rotatedToken = createOpaqueToken();
+  const rotatedSessionId = crypto.randomUUID();
+  const rotatedTokenHash = await sha256Hex(rotatedToken);
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE device_authorization_requests
+       SET status = 'approved', approved_by_device_id = ?, resolved_at = ?
+       WHERE id = ? AND account_id = ? AND status = 'pending' AND expires_at > ?
+         AND consumed_at IS NULL AND verification_code_hash = ?
+         AND EXISTS (
+           SELECT 1 FROM devices approver
+           WHERE approver.id = ? AND approver.account_id = ? AND approver.status = 'active'
+         )
+         AND EXISTS (
+           SELECT 1 FROM devices pending
+           WHERE pending.id = device_authorization_requests.pending_device_id
+             AND pending.account_id = device_authorization_requests.account_id
+             AND pending.status = 'pending'
+         )
+         AND EXISTS (
+           SELECT 1 FROM sessions
+           WHERE id = ? AND account_id = ? AND device_id = ?
+             AND revoked_at IS NULL AND expires_at > ?
+         )`,
+    ).bind(
+      session.device_id, now, body.requestId, session.account_id, now,
+      await sha256Hex(body.pairingCode), session.device_id, session.account_id,
+      session.id, session.account_id, session.device_id, now,
+    ),
+    env.DB.prepare(
+      `UPDATE sessions SET revoked_at = ?
+       WHERE id = ? AND revoked_at IS NULL AND expires_at > ?
+         AND EXISTS (
+           SELECT 1 FROM device_authorization_requests
+           WHERE id = ? AND status = 'approved' AND resolved_at = ? AND approved_by_device_id = ?
+         )`,
+    ).bind(now, session.id, now, body.requestId, now, session.device_id),
+    env.DB.prepare(
+      `INSERT INTO sessions
+        (id, token_hash, account_id, device_id, created_at, expires_at, last_seen_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ? AND revoked_at = ?)
+         AND EXISTS (
+           SELECT 1 FROM devices WHERE id = ? AND account_id = ? AND status = 'active'
+         )
+         AND EXISTS (
+           SELECT 1 FROM device_authorization_requests
+           WHERE id = ? AND status = 'approved' AND resolved_at = ? AND approved_by_device_id = ?
+         )`,
+    ).bind(
+      rotatedSessionId, rotatedTokenHash, session.account_id, session.device_id, now, expiresAt, now,
+      session.id, now, session.device_id, session.account_id, body.requestId, now, session.device_id,
+    ),
+  ]);
+  if (results.some((result) => result.meta.changes !== 1)) {
+    return json({ error: 'Approval or session rotation could not be completed.' }, 409, responseHeaders(request, env));
+  }
+  const headers = responseHeaders(request, env);
+  headers.append('Set-Cookie', cookieHeader(rotatedToken, Math.floor(SESSION_TTL_MS / 1000)));
+  return json({ approved: true, sessionRotated: true }, 200, headers);
 }
 
 async function denyDeviceRequest(request: Request, env: Env, session: Session): Promise<Response> {
@@ -852,18 +892,38 @@ async function pairingRegistrationVerify(request: Request, env: Env): Promise<Re
 }
 
 async function revokeDevice(request: Request, env: Env, session: Session, deviceId: string): Promise<Response> {
+  if (deviceId === session.device_id) {
+    return json({ error: 'Use sign out to end the current device session.' }, 409, responseHeaders(request, env));
+  }
   const body = await readBody(request);
   if (!body || !isRecord(body.response)) return json({ error: 'Fresh passkey verification is required.' }, 400, responseHeaders(request, env));
   if (!await verifyStepUp(env, session, `revoke:${deviceId}`, body.response)) {
     return json({ error: 'Fresh passkey verification failed. The device was not revoked.' }, 401, responseHeaders(request, env));
   }
+
   const now = Date.now();
+  const expiresAt = now + SESSION_TTL_MS;
+  const rotatedToken = createOpaqueToken();
+  const rotatedSessionId = crypto.randomUUID();
+  const rotatedTokenHash = await sha256Hex(rotatedToken);
   const revoked = await env.DB.batch([
     env.DB.prepare(
       `UPDATE devices SET status = 'revoked', revoked_at = ?
        WHERE id = ? AND account_id = ? AND status = 'active'
-         AND (SELECT COUNT(*) FROM devices WHERE account_id = ? AND status = 'active') > 1`,
-    ).bind(now, deviceId, session.account_id, session.account_id),
+         AND (SELECT COUNT(*) FROM devices WHERE account_id = ? AND status = 'active') > 1
+         AND EXISTS (
+           SELECT 1 FROM sessions
+           WHERE id = ? AND account_id = ? AND device_id = ?
+             AND revoked_at IS NULL AND expires_at > ?
+         )
+         AND EXISTS (
+           SELECT 1 FROM devices WHERE id = ? AND account_id = ? AND status = 'active'
+         )`,
+    ).bind(
+      now, deviceId, session.account_id, session.account_id,
+      session.id, session.account_id, session.device_id, now,
+      session.device_id, session.account_id,
+    ),
     env.DB.prepare(
       `UPDATE sessions SET revoked_at = ?
        WHERE device_id = ? AND revoked_at IS NULL
@@ -888,13 +948,30 @@ async function revokeDevice(request: Request, env: Env, session: Session, device
          WHERE approved_by_device_id = ? AND status = 'denied' AND consumed_at IS NULL
        )`,
     ).bind(now, deviceId),
+    env.DB.prepare(
+      `UPDATE sessions SET revoked_at = ?
+       WHERE id = ? AND revoked_at IS NULL AND expires_at > ?
+         AND EXISTS (SELECT 1 FROM devices WHERE id = ? AND account_id = ? AND status = 'active')
+         AND EXISTS (SELECT 1 FROM devices WHERE id = ? AND status = 'revoked')`,
+    ).bind(now, session.id, now, session.device_id, session.account_id, deviceId),
+    env.DB.prepare(
+      `INSERT INTO sessions
+        (id, token_hash, account_id, device_id, created_at, expires_at, last_seen_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ? AND revoked_at = ?)
+         AND EXISTS (SELECT 1 FROM devices WHERE id = ? AND account_id = ? AND status = 'active')
+         AND EXISTS (SELECT 1 FROM devices WHERE id = ? AND status = 'revoked')`,
+    ).bind(
+      rotatedSessionId, rotatedTokenHash, session.account_id, session.device_id, now, expiresAt, now,
+      session.id, now, session.device_id, session.account_id, deviceId,
+    ),
   ]);
-  if (revoked[0]?.meta.changes !== 1) {
-    return json({ error: 'Device not found, already revoked, or it is the last active device.' }, 409);
+  if (revoked[0]?.meta.changes !== 1 || revoked[5]?.meta.changes !== 1 || revoked[6]?.meta.changes !== 1) {
+    return json({ error: 'Device revocation or session rotation could not be completed.' }, 409, responseHeaders(request, env));
   }
   const headers = responseHeaders(request, env);
-  if (deviceId === session.device_id) headers.append('Set-Cookie', clearCookie());
-  return json({ revoked: true }, 200, headers);
+  headers.append('Set-Cookie', cookieHeader(rotatedToken, Math.floor(SESSION_TTL_MS / 1000)));
+  return json({ revoked: true, sessionRotated: true }, 200, headers);
 }
 
 async function logout(request: Request, env: Env, session: Session): Promise<Response> {
