@@ -5,12 +5,13 @@
 1. Create a Cloudflare D1 database named `haven-db`.
 2. Copy `apps/worker/.dev.vars.example` to `apps/worker/.dev.vars`.
 3. Keep the local values as `RP_ID=localhost` and `APP_ORIGIN=http://localhost:5173` for local development only.
-4. Replace the placeholder `database_id` in `apps/worker/wrangler.toml` with the D1 database ID.
+4. The Wrangler file contains an all-zero **local-only placeholder** D1 ID. Replace it with the real D1 database ID before any remote command.
 5. Install/authenticate Wrangler, then apply migrations locally or remotely as appropriate:
 
    ```sh
-   pnpm exec wrangler d1 migrations apply haven-db --local
-   pnpm --filter @haven/worker exec wrangler dev --port 8787
+   pnpm build
+   pnpm --filter @haven/worker exec wrangler d1 migrations apply haven-db --local --config wrangler.toml
+   pnpm --filter @haven/worker exec wrangler dev --config wrangler.toml --port 8787
    ```
 
 6. In another terminal, run the client:
@@ -19,7 +20,7 @@
    pnpm dev
    ```
 
-The Vite development server proxies `/api` to the local Worker. The browser origin is `http://localhost:5173`; the WebAuthn RP ID is `localhost`. Secure cookies are required; modern browsers treat localhost as a secure context for this purpose.
+The Vite development server proxies `/api` to the local Worker. The Worker serves the built client assets from `apps/client/dist`; the browser origin is `http://localhost:5173` while developing through Vite, and the WebAuthn RP ID is `localhost`. Secure cookies are required; modern browsers treat localhost as a secure context for this purpose. The Worker refuses to start its API when `APP_ORIGIN` is not an exact origin, is not HTTPS (except localhost), or is outside the configured RP ID.
 
 ## Production configuration
 
@@ -27,11 +28,11 @@ Before deployment:
 - Bind the production D1 database as `DB`.
 - Configure `RP_ID` to the exact host name of the client origin (for example, `chat.example.com`, without scheme or path).
 - Configure `APP_ORIGIN` to the exact HTTPS origin (for example, `https://chat.example.com`).
-- Serve the client and Worker on the same origin, or configure a deliberate same-site deployment with exact CORS and cookie behavior. Do not use broad wildcard origins.
+- The Worker is configured to serve the built client from the same origin, so deploy the client and API together. Do not use broad wildcard origins.
 - Apply migrations to the production D1 database.
 - Review Cloudflare rate limits, logs, backups, and account recovery procedures before enrolling real devices.
 
-Do not deploy the example localhost values. The current Wrangler config intentionally contains a placeholder D1 database ID and is not deployable until replaced.
+Do not deploy the example localhost values. The current Wrangler config intentionally contains an all-zero local-only D1 ID and is not deployable remotely until replaced.
 
 ## Issuing the first-device invitation
 
