@@ -342,7 +342,9 @@ async function bootstrapVerify(request: Request, env: Env): Promise<Response> {
 
 async function extractChallenge(clientDataJSON: string): Promise<string> {
   try {
-    const binary = atob(clientDataJSON.replace(/-/gu, '+').replace(/_/gu, '/'));
+    const base64 = clientDataJSON.replace(/-/gu, '+').replace(/_/gu, '/');
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+    const binary = atob(padded);
     const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { challenge?: unknown };
     return typeof parsed.challenge === 'string' ? parsed.challenge : '';
@@ -446,6 +448,9 @@ async function createDeviceRequest(request: Request, env: Env): Promise<Response
 }
 
 async function pairingStatus(request: Request, env: Env): Promise<Response> {
+  if (!await rateLimit(env, request, 'pairing-status', 30)) {
+    return json({ error: 'Too many status checks. Try again shortly.' }, 429);
+  }
   const token = new URL(request.url).searchParams.get('token');
   if (!token) return json({ error: 'Pairing token is required.' }, 400);
   const row = await env.DB.prepare(
