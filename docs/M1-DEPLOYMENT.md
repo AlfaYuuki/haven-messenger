@@ -45,7 +45,7 @@ node scripts/issue-first-device-invitation.mjs owner-a
 node scripts/issue-first-device-invitation.mjs owner-b
 ```
 
-The script generates a 256-bit random token, stores only its SHA-256 digest in D1, and prints the raw token once after the database write succeeds. The invitation expires after 60 minutes and is single-use. Deliver it to the intended account owner through a private channel; do not put it in source control, tickets, logs, screenshots, or chat history.
+The script generates a 256-bit random token, stores only its SHA-256 digest in D1, and prints the raw token once after the database write succeeds. CI also runs both operator scripts on a Windows runner with a mocked pnpm/Wrangler command, validating cmd.exe quoting and temporary SQL paths containing spaces without contacting Cloudflare. This is a shell-invocation smoke test, not a real remote provisioning run. The invitation expires after 60 minutes and is single-use. Deliver it to the intended account owner through a private channel; do not put it in source control, tickets, logs, screenshots, or chat history.
 
 ## M1 API overview
 
