@@ -83,7 +83,7 @@ The D1 migrations define accounts, devices, passkey credentials, one-time challe
 - Passkey ceremonies reject invalid origin/RP ID, invalid signatures, wrong ceremony types, expired challenges and replay.
 - A pending device cannot access protected routes.
 - Only an active device of the same account can approve a pending device, with a matching out-of-band comparison code and fresh passkey assertion.
-- Synced/multi-device passkeys are rejected; already-enrolled credentials are excluded from new registration ceremonies.
+- Synced/multi-device passkeys are accepted; credentials belonging to currently active devices are excluded from new registration ceremonies. Credentials belonging only to revoked devices do not block re-enrollment.
 - Revoked devices cannot authenticate, approve, or reuse sessions; approvals they issued are invalidated.
 - Enrollment is atomic: a failed credential insert cannot leave an active device without a passkey or consume the first-device invitation.
 - Sensitive approval/revocation actions rotate the current session; logout-all ends all sessions.
