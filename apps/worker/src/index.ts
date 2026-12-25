@@ -1145,6 +1145,10 @@ export default {
          WHERE expires_at <= ? OR (used_at IS NOT NULL AND used_at <= ?)`,
       ).bind(now, now - month),
       env.DB.prepare(
+        `DELETE FROM device_pairing_windows
+         WHERE expires_at <= ? OR (used_by_request_id IS NOT NULL AND created_at <= ?)`,
+      ).bind(now, now - month),
+      env.DB.prepare(
         `DELETE FROM sessions
          WHERE (expires_at <= ? OR revoked_at IS NOT NULL) AND created_at <= ?`,
       ).bind(now, now - month),
