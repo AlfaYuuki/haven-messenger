@@ -10,6 +10,11 @@ export interface ChallengeDatabase {
   };
 }
 export type ChallengePurpose = 'registration' | 'authentication' | 'device-approval';
+export interface ChallengeContext {
+  accountId: string | null;
+  deviceId: string | null;
+  contextId: string | null;
+}
 const encoder = new TextEncoder();
 export async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', encoder.encode(value));
@@ -27,11 +32,20 @@ export function createOpaqueToken(byteLength = 32): string {
  * Claims a challenge exactly once. Only its digest is compared in D1.
  * A failed verification still consumes the claim to prevent replay races.
  */
-export async function consumeChallenge(db: ChallengeDatabase, challenge: string, purpose: ChallengePurpose, now: number): Promise<boolean> {
+export async function consumeChallenge(
+  db: ChallengeDatabase,
+  challenge: string,
+  purpose: ChallengePurpose,
+  now: number,
+  context: ChallengeContext = { accountId: null, deviceId: null, contextId: null },
+): Promise<boolean> {
   if (!challenge || challenge.length > 1024) return false;
   const digest = await sha256Hex(challenge);
   const result = await db.prepare(
-    'UPDATE auth_challenges SET consumed_at = ? WHERE challenge_hash = ? AND purpose = ? AND consumed_at IS NULL AND expires_at > ?'
-  ).bind(now, digest, purpose, now).run();
+    `UPDATE auth_challenges SET consumed_at = ?
+     WHERE challenge_hash = ? AND purpose = ?
+       AND account_id IS ? AND device_id IS ? AND context_id IS ?
+       AND consumed_at IS NULL AND expires_at > ?`,
+  ).bind(now, digest, purpose, context.accountId, context.deviceId, context.contextId, now).run();
   return result.meta?.changes === 1;
 }
