@@ -52,7 +52,7 @@ The script generates a 256-bit random token, stores only its SHA-256 digest in D
 - `POST /api/auth/bootstrap/options` and `POST /api/auth/bootstrap/verify`: first device using the one-time invitation.
 - `POST /api/auth/login/options` and `POST /api/auth/login/verify`: discoverable passkey authentication.
 - `POST /api/devices/requests`: create a pending additional-device request.
-- `GET /api/devices/requests/status?token=...`: check the pending device's approval state.
+- `POST /api/devices/requests/status` with `{ pairingToken }`: check the pending device's approval state. Pairing bearer tokens are sent in the request body, never in URLs.
 - `GET /api/devices/requests`: list requests on an authenticated active device.
 - `POST /api/auth/step-up/options` with `{ contextId }`: request a fresh passkey assertion bound to a sensitive action.
 - `POST /api/devices/requests/approve` with `{ requestId, pairingCode, response }`: compare the code shown on the new device and approve only after a fresh passkey assertion.
@@ -62,7 +62,7 @@ The script generates a 256-bit random token, stores only its SHA-256 digest in D
 - `POST /api/devices/:id/revoke` with a fresh passkey assertion: revoke a device and its sessions.
 - `POST /api/auth/logout` and `POST /api/auth/logout-all`: revoke one or all account sessions.
 
-Sessions are opaque, seven-day tokens stored only as SHA-256 digests in D1 and delivered through Secure, HttpOnly, SameSite=Strict cookies. State-changing browser requests require the exact configured `Origin`. The Worker rate-limits authentication, pairing initiation, and step-up challenges by a one-way hash of the client IP. Pairing requests are capped at three outstanding requests per account. JSON request bodies are limited to 64 KiB. A scheduled hourly cleanup expires stale requests and removes old challenges, rate-limit buckets, invitations, and sessions.
+Sessions are opaque, seven-day tokens stored only as SHA-256 digests in D1 and delivered through Secure, HttpOnly, SameSite=Strict cookies. State-changing browser requests require the exact configured `Origin`. The Worker rate-limits authentication, pairing initiation, pairing registration, and step-up challenges by a one-way hash of the client IP. Pairing requests are capped at three outstanding requests per account. JSON request bodies are limited to 64 KiB. A scheduled hourly cleanup expires stale requests and removes old challenges, rate-limit buckets, invitations, and sessions.
 
 ## Security boundary
 
