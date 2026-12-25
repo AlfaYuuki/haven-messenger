@@ -4,6 +4,7 @@ import {
   verifyAuthenticationResponse,
   verifyRegistrationResponse,
   type AuthenticationResponseJSON,
+  type AuthenticatorTransport,
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
 import { createOpaqueToken, sha256Hex } from './auth-crypto';
@@ -225,9 +226,12 @@ async function credentialForId(env: Env, credentialId: string): Promise<Credenti
 }
 
 function parseTransports(value: string): AuthenticatorTransport[] {
+  const allowed = new Set<AuthenticatorTransport>(['ble', 'hybrid', 'internal', 'nfc', 'usb']);
   try {
     const parsed: unknown = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed.filter((item): item is AuthenticatorTransport => typeof item === 'string') : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is AuthenticatorTransport => typeof item === 'string' && allowed.has(item as AuthenticatorTransport))
+      : [];
   } catch {
     return [];
   }
