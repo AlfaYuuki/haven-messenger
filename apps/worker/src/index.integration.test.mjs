@@ -247,6 +247,7 @@ describe('device enrollment transaction guarantees', () => {
     expect(database.prepare('SELECT status FROM devices WHERE id = ?').get(targetId).status).toBe('revoked');
     expect(database.prepare('SELECT status FROM device_authorization_requests WHERE id = ?').get(requestId).status).toBe('denied');
     expect(database.prepare('SELECT status FROM devices WHERE id = ?').get(pendingDeviceId).status).toBe('revoked');
+    expect(database.prepare('SELECT COUNT(*) AS total FROM device_pairing_windows WHERE account_id = ?').get('owner-a').total).toBe(0);
     expect(database.prepare('SELECT revoked_at FROM sessions WHERE token_hash = ?').get(sha256(sessionToken)).revoked_at).not.toBeNull();
     expect(database.prepare('SELECT COUNT(*) AS total FROM sessions WHERE account_id = ? AND revoked_at IS NULL').get('owner-a').total).toBe(1);
   });
@@ -278,6 +279,12 @@ describe('device enrollment transaction guarantees', () => {
 
   it('logout-all revokes sessions and invalidates outstanding approvals', async () => {
     seedSession(database);
+    const now = Date.now();
+    database.prepare(
+      `INSERT INTO device_pairing_windows
+       (id, account_id, opened_by_device_id, token_hash, expires_at, created_at)
+       VALUES ('44444444-4444-4444-8444-444444444444', 'owner-a', ?, ?, ?, ?)`,
+    ).run(approverId, sha256('unused-pairing-window-token'), now + 600_000, now);
     const response = await getStepUpAssertion(env, 'logout-all');
 
     const logoutRequest = new Request('http://localhost:8787/api/auth/logout-all', {
@@ -352,6 +359,29 @@ describe('device enrollment transaction guarantees', () => {
     expect(first.status).toBe(201);
     const second = await worker.fetch(createRequest(), env);
     expect(second.status).toBe(403);
+  });
+
+  it('excludes credentials from revoked devices when enrolling a new passkey', async () => {
+    const now = Date.now();
+    database.prepare(
+      `INSERT INTO devices (id, account_id, label, status, created_at, revoked_at)
+       VALUES ('66666666-6666-4666-8666-666666666666', 'owner-a', 'Old phone', 'revoked', ?, ?)`,
+    ).run(now - 10_000, now);
+    database.prepare(
+      `INSERT INTO passkey_credentials
+       (credential_id, device_id, public_key, sign_count, transports_json, created_at)
+       VALUES ('credential-revoked', '66666666-6666-4666-8666-666666666666', ?, 0, '["internal"]', ?)`,
+    ).run(new Uint8Array([7, 7, 7]), now - 10_000);
+
+    await beginRegistration();
+
+    const options = mockedWebAuthn.generateRegistrationOptions.mock.calls.at(-1)?.[0];
+    expect(options.excludeCredentials).toEqual([
+      expect.objectContaining({ id: 'credential-approver' }),
+    ]);
+    expect(options.excludeCredentials).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: 'credential-revoked' })]),
+    );
   });
 
   it('refuses enrollment if the approving device is revoked after registration options are issued', async () => {
