@@ -587,6 +587,9 @@ async function listPendingRequests(request: Request, env: Env, session: Session)
 }
 
 async function stepUpOptions(request: Request, env: Env, session: Session): Promise<Response> {
+  if (!await rateLimit(env, request, 'step-up-options', 10)) {
+    return json({ error: 'Too many verification attempts. Try again later.' }, 429, responseHeaders(request, env));
+  }
   const body = await readBody(request);
   const contextId = body?.contextId;
   if (
@@ -991,7 +994,7 @@ export default {
     await env.DB.batch([
       env.DB.prepare(
         `UPDATE device_authorization_requests SET status = 'expired', resolved_at = ?
-         WHERE status = 'pending' AND expires_at <= ?`,
+         WHERE status IN ('pending', 'approved') AND consumed_at IS NULL AND expires_at <= ?`,
       ).bind(now, now),
       env.DB.prepare(
         `UPDATE devices SET status = 'revoked', revoked_at = ?
