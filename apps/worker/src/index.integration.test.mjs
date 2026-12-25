@@ -256,7 +256,7 @@ describe('device enrollment transaction guarantees', () => {
     });
     const result = await worker.fetch(verifyRequest, env);
 
-    expect(result.status).toBe(409);
+    expect(result.status).toBe(403);
     expect(database.prepare('SELECT consumed_at FROM device_authorization_requests WHERE id = ?').get(requestId).consumed_at).toBeNull();
     expect(database.prepare('SELECT status FROM devices WHERE id = ?').get(pendingDeviceId).status).toBe('pending');
     expect(database.prepare('SELECT COUNT(*) AS total FROM passkey_credentials WHERE device_id = ?').get(pendingDeviceId).total).toBe(0);
