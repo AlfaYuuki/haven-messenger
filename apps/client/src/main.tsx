@@ -232,7 +232,8 @@ function App() {
 
           <div className="content-grid">
             <section className="card">
-              <div className="card-heading"><div><p className="eyebrow">TRUSTED ACCESS</p><h3>Your devices</h3></div><span className="count">{devices.length}</span></div>
+              <div className="card-heading"><div><p className="eyebrow">TRUSTED ACCESS</p><h3>Your passkeys</h3></div><span className="count">{devices.length}</span></div>
+              <p className="muted">A synced passkey may be available on more than one device. Revoking it here disables that credential across HAVEN; it does not necessarily remove copies from your platform password manager.</p>
               <div className="device-list">
                 {devices.map((device) => (
                   <div className="device-row" key={device.id}>
