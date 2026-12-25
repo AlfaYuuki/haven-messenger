@@ -102,7 +102,7 @@ function makeAuthenticationResponse(challenge) {
   };
 }
 
-async function getStepUpAssertion(contextId) {
+async function getStepUpAssertion(env, contextId) {
   const optionsRequest = new Request('http://localhost:8787/api/auth/step-up/options', {
     method: 'POST',
     headers: {
@@ -196,7 +196,7 @@ describe('device enrollment transaction guarantees', () => {
        WHERE id = ?`,
     ).run(requestId);
     seedSession(database);
-    const response = await getStepUpAssertion(`approve:${requestId}`);
+    const response = await getStepUpAssertion(env, `approve:${requestId}`);
 
     const approveRequest = new Request('http://localhost:8787/api/devices/requests/approve', {
       method: 'POST',
@@ -225,7 +225,7 @@ describe('device enrollment transaction guarantees', () => {
        VALUES (?, 'owner-a', 'Old tablet', 'active', ?, ?)`,
     ).run(targetId, now, now);
     seedSession(database);
-    const response = await getStepUpAssertion(`revoke:${targetId}`);
+    const response = await getStepUpAssertion(env, `revoke:${targetId}`);
 
     const revokeRequest = new Request(`http://localhost:8787/api/devices/${targetId}/revoke`, {
       method: 'POST',
