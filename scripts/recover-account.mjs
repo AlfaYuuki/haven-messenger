@@ -20,7 +20,6 @@ const tokenHash = createHash('sha256').update(token, 'utf8').digest('hex');
 const now = Date.now();
 const expiresAt = now + 60 * 60 * 1000;
 const sql = `
-BEGIN IMMEDIATE;
 UPDATE device_authorization_requests
   SET status = 'denied', resolved_at = ${now}, consumed_at = COALESCE(consumed_at, ${now})
   WHERE account_id = '${accountId}' AND status IN ('pending', 'approved');
@@ -38,7 +37,6 @@ UPDATE accounts SET first_device_enrolled_at = NULL
 INSERT INTO first_device_invitations (token_hash, account_id, expires_at, created_at)
   SELECT '${tokenHash}', id, ${expiresAt}, ${now}
   FROM accounts WHERE id = '${accountId}' AND status = 'active';
-COMMIT;
 `.trim();
 
 const directory = mkdtempSync(join(tmpdir(), 'haven-recovery-'));
