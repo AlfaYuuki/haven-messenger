@@ -11,6 +11,7 @@ import { createOpaqueToken, sha256Hex } from './auth-crypto';
 
 interface Env {
   DB: D1Database;
+  ASSETS: Fetcher;
   RP_ID: string;
   APP_ORIGIN: string;
 }
@@ -673,6 +674,9 @@ export default {
       if (url.pathname === '/api/devices/requests/approve' && request.method === 'POST') return approveDevice(request, env, session);
       const revokeMatch = url.pathname.match(/^\/api\/devices\/([0-9a-f-]{36})\/revoke$/u);
       if (revokeMatch && request.method === 'POST') return revokeDevice(request, env, session, revokeMatch[1]!);
+      if ((request.method === 'GET' || request.method === 'HEAD') && !url.pathname.startsWith('/api/')) {
+        return env.ASSETS.fetch(request);
+      }
       return json({ error: 'Not found.' }, 404, headers);
     } catch {
       return json({ error: 'The request could not be completed.' }, 500, headers);
