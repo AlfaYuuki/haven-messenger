@@ -99,3 +99,8 @@ E2EE identity keys, device-to-device cryptographic verification, secure key tran
 ### Local D1 CI smoke test
 
 CI applies the migration set to an isolated local Wrangler D1 database and verifies that exactly two fixed account slots are seeded. This validates Wrangler's local D1 migration path, but it does not replace production D1 validation or full Worker-runtime tests.
+
+
+## Passkey portability decision (M1)
+
+M1 accepts both single-device and synced passkeys. Approval authorizes a passkey credential for the account; it does not prove that a credential is confined to one physical device. This is intentional for Web, Android, and desktop compatibility. M2 must introduce separate cryptographic device identity and device-to-device trust before claiming per-physical-device cryptographic isolation. The credential's WebAuthn backup-eligibility and backup-state metadata are retained for future policy and security review.
