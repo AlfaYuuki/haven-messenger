@@ -226,15 +226,12 @@ async function getSession(request: Request, env: Env): Promise<Session | null> {
        AND d.status = 'active' AND a.status = 'active'`,
   ).bind(await sha256Hex(token), Date.now()).first<Session>();
   if (row) {
-    await env.DB.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?')
-      .bind(Date.now(), row.id).run();
+    const now = Date.now();
+    await env.DB.prepare(
+      'UPDATE sessions SET last_seen_at = ? WHERE id = ? AND last_seen_at < ?',
+    ).bind(now, row.id, now - 5 * 60 * 1000).run();
   }
   return row ?? null;
-}
-
-async function requireSession(request: Request, env: Env): Promise<Session | Response> {
-  const session = await getSession(request, env);
-  return session ?? json({ error: 'Authentication required.' }, 401);
 }
 
 async function issueSessionResponse(
