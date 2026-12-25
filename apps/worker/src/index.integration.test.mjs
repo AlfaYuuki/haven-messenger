@@ -78,6 +78,45 @@ function makeRegistrationResponse(challenge) {
   };
 }
 
+const sessionToken = 'integration-session-token-with-32-bytes-minimum';
+
+function seedSession(database) {
+  const now = Date.now();
+  database.prepare(
+    `INSERT INTO sessions (id, token_hash, account_id, device_id, created_at, expires_at, last_seen_at)
+     VALUES ('55555555-5555-4555-8555-555555555555', ?, 'owner-a', ?, ?, ?, ?)`,
+  ).run(sha256(sessionToken), approverId, now, now + 60 * 60 * 1000, now);
+}
+
+function makeAuthenticationResponse(challenge) {
+  return {
+    id: 'credential-approver',
+    rawId: 'credential-approver',
+    type: 'public-key',
+    response: {
+      clientDataJSON: Buffer.from(JSON.stringify({ challenge, type: 'webauthn.get', origin: 'http://localhost:8787' })).toString('base64url'),
+      authenticatorData: '',
+      signature: '',
+      userHandle: null,
+    },
+  };
+}
+
+async function getStepUpAssertion(contextId) {
+  const optionsRequest = new Request('http://localhost:8787/api/auth/step-up/options', {
+    method: 'POST',
+    headers: {
+      Origin: 'http://localhost:8787',
+      Cookie: `__Host-haven_session=${sessionToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ contextId }),
+  });
+  const optionsResponse = await worker.fetch(optionsRequest, env);
+  expect(optionsResponse.status).toBe(200);
+  return makeAuthenticationResponse('step-up-challenge');
+}
+
 describe('device enrollment transaction guarantees', () => {
   let database;
   let env;
@@ -149,6 +188,62 @@ describe('device enrollment transaction guarantees', () => {
     expect(optionsResponse.status).toBe(200);
     return makeRegistrationResponse('pairing-registration-challenge');
   }
+
+  it('requires a fresh passkey assertion and rotates the session when approving a device', async () => {
+    database.prepare(
+      `UPDATE device_authorization_requests
+       SET status = 'pending', approved_by_device_id = NULL, resolved_at = NULL, consumed_at = NULL
+       WHERE id = ?`,
+    ).run(requestId);
+    seedSession(database);
+    const response = await getStepUpAssertion(`approve:${requestId}`);
+
+    const approveRequest = new Request('http://localhost:8787/api/devices/requests/approve', {
+      method: 'POST',
+      headers: {
+        Origin: 'http://localhost:8787',
+        Cookie: `__Host-haven_session=${sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ requestId, pairingCode: 'ABCD2345', response }),
+    });
+    const result = await worker.fetch(approveRequest, env);
+
+    expect(result.status).toBe(200);
+    expect(result.headers.get('Set-Cookie')).toContain('__Host-haven_session=');
+    expect(result.headers.get('Set-Cookie')).not.toContain(sessionToken);
+    expect(database.prepare('SELECT status FROM device_authorization_requests WHERE id = ?').get(requestId).status).toBe('approved');
+    expect(database.prepare('SELECT revoked_at FROM sessions WHERE token_hash = ?').get(sha256(sessionToken)).revoked_at).not.toBeNull();
+    expect(database.prepare('SELECT COUNT(*) AS total FROM sessions WHERE account_id = ? AND revoked_at IS NULL').get('owner-a').total).toBe(1);
+  });
+
+  it('requires fresh passkey verification and rotates the session when revoking a device', async () => {
+    const targetId = '66666666-6666-4666-8666-666666666666';
+    const now = Date.now();
+    database.prepare(
+      `INSERT INTO devices (id, account_id, label, status, created_at, activated_at)
+       VALUES (?, 'owner-a', 'Old tablet', 'active', ?, ?)`,
+    ).run(targetId, now, now);
+    seedSession(database);
+    const response = await getStepUpAssertion(`revoke:${targetId}`);
+
+    const revokeRequest = new Request(`http://localhost:8787/api/devices/${targetId}/revoke`, {
+      method: 'POST',
+      headers: {
+        Origin: 'http://localhost:8787',
+        Cookie: `__Host-haven_session=${sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ response }),
+    });
+    const result = await worker.fetch(revokeRequest, env);
+
+    expect(result.status).toBe(200);
+    expect(result.headers.get('Set-Cookie')).toContain('__Host-haven_session=');
+    expect(database.prepare('SELECT status FROM devices WHERE id = ?').get(targetId).status).toBe('revoked');
+    expect(database.prepare('SELECT revoked_at FROM sessions WHERE token_hash = ?').get(sha256(sessionToken)).revoked_at).not.toBeNull();
+    expect(database.prepare('SELECT COUNT(*) AS total FROM sessions WHERE account_id = ? AND revoked_at IS NULL').get('owner-a').total).toBe(1);
+  });
 
   it('refuses enrollment if the approving device has been revoked', async () => {
     database.prepare(`UPDATE devices SET status = 'revoked', revoked_at = ? WHERE id = ?`).run(Date.now(), approverId);
