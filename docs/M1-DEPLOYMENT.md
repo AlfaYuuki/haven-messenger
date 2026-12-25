@@ -66,7 +66,7 @@ Sessions are opaque, seven-day tokens stored only as SHA-256 digests in D1 and d
 
 ## Security boundary
 
-M1 authenticates account access and authorizes devices. Only device-bound passkeys are accepted: synced/multi-device passkeys are rejected because they cannot enforce per-device approval. Registration excludes credentials already enrolled to the account, preventing accidental duplicate registration on a shared authenticator. It does not establish E2EE device identity, exchange message keys, encrypt messages, or provide cryptographic recovery. Those are separate M2 requirements. Do not treat an approved device as E2EE-trusted until M2 device verification is implemented.
+M1 authenticates account access and authorizes passkey credentials. Both device-bound and synced/multi-device passkeys are accepted for platform compatibility. Approval authorizes the credential, not a unique physical device; one synced passkey may be available on multiple devices. Registration excludes credentials belonging to currently active devices, while credentials associated only with revoked devices may be enrolled again. M1 does not establish E2EE device identity, exchange message keys, encrypt messages, or provide cryptographic recovery. Those are separate M2 requirements. Do not treat an approved passkey as E2EE-trusted until M2 device verification is implemented.
 
 ## Static asset security headers
 
