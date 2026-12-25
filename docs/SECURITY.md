@@ -22,7 +22,7 @@ Public source code does not expose private D1 records or private conversations b
 - Challenges are context-bound, short-lived, and atomically consumed.
 - Only active same-account devices can approve another device.
 - Approval requires an out-of-band comparison code and a fresh passkey assertion.
-- Synced/multi-device passkeys are rejected because they cannot enforce the per-device authorization model.
+- Synced/multi-device passkeys are accepted for platform compatibility. M1 authorizes a passkey credential, not a unique physical device; M2 adds separate cryptographic device identity and trust.
 - Enrollment and revocation state changes use D1 batches.
 - Revocation invalidates sessions and outstanding approvals; logout-all invalidates all account sessions and pending approvals.
 - Browser sessions use Secure, HttpOnly, SameSite cookies; state-changing requests validate the exact Origin.
