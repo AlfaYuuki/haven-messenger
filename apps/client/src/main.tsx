@@ -47,6 +47,15 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
 
+  const clearEphemeralSecrets = () => {
+    setInvitation('');
+    setPairingWindowSecret('');
+    setPairingToken('');
+    setPairingCode('');
+    setPairingStatus('');
+    setApprovalCodes({});
+  };
+
   const refresh = useCallback(async () => {
     try {
       const identity = await api<Me>('/api/me');
@@ -62,6 +71,7 @@ function App() {
         setMe(null);
         setDevices([]);
         setRequests([]);
+        clearEphemeralSecrets();
       } else {
         setError('Unable to refresh account state. Your current session view has been preserved; retry when the connection is available.');
       }
@@ -153,6 +163,7 @@ function App() {
       body: JSON.stringify({ pairingToken, response }),
     });
     setPairingToken('');
+    setPairingCode('');
     setPairingStatus('');
     setNotice('This device is approved and enrolled.');
     await refresh();
@@ -183,6 +194,7 @@ function App() {
 
   const deny = (requestId: string) => run(async () => {
     await api('/api/devices/requests/deny', { method: 'POST', body: JSON.stringify({ requestId }) });
+    setApprovalCodes((current) => ({ ...current, [requestId]: '' }));
     setNotice('Device request denied.');
     await refresh();
   });
@@ -196,12 +208,14 @@ function App() {
 
   const logout = () => run(async () => {
     await api('/api/auth/logout', { method: 'POST', body: '{}' });
+    clearEphemeralSecrets();
     await refresh();
   });
 
   const logoutAll = () => run(async () => {
     const response = await stepUp('logout-all');
     await api('/api/auth/logout-all', { method: 'POST', body: JSON.stringify({ response }) });
+    clearEphemeralSecrets();
     await refresh();
   });
 
