@@ -1,0 +1,13 @@
+name = "haven-worker"
+main = "src/index.ts"
+compatibility_date = "2026-12-25"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "haven-db"
+database_id = "REPLACE_WITH_CLOUDFLARE_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Configure RP_ID and APP_ORIGIN as Worker variables in the Cloudflare dashboard.
+# Never deploy with localhost values. RP_ID must be the exact relying-party
+# domain, and APP_ORIGIN must be the exact HTTPS origin serving the client.
