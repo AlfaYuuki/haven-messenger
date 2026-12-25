@@ -124,6 +124,7 @@ describe('device enrollment transaction guarantees', () => {
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
     database.exec(readFileSync(new URL('../migrations/0001_identity.sql', import.meta.url), 'utf8'));
+    database.exec(readFileSync(new URL('../migrations/0002_auth_rate_limits.sql', import.meta.url), 'utf8'));
     database.exec(readFileSync(new URL('../migrations/0003_device_authorization_hardening.sql', import.meta.url), 'utf8'));
     database.exec(readFileSync(new URL('../migrations/0004_pairing_windows.sql', import.meta.url), 'utf8'));
     env = makeEnvironment(database);
