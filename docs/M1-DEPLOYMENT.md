@@ -71,3 +71,16 @@ M1 authenticates account access and authorizes devices. Only device-bound passke
 ## Static asset security headers
 
 The client build includes `apps/client/public/_headers`. Cloudflare Workers Static Assets applies this file to static responses, including the content security policy, framing protection, MIME sniffing protection, referrer policy, and permissions policy. Worker-generated API responses set their own no-store and security headers.
+
+
+## Lost-device account recovery
+
+M1 includes an operator-only recovery script for an account whose authorized devices are all lost or reset. It revokes every session and device for the selected account, invalidates pending authorizations and pairing windows, removes the account's passkey credential records, resets first-device enrollment, and issues a fresh one-time invitation. This is intentionally destructive and must be run only by the trusted operator after independently verifying the account owner's identity through an out-of-band process.
+
+After remote D1 migrations are applied, run from the repository root:
+
+```sh
+HAVEN_CONFIRM_ACCOUNT_RECOVERY=owner-a node scripts/recover-account.mjs owner-a
+```
+
+Use `owner-b` for the other account. The environment confirmation must exactly match the account argument. The invitation is printed once and must be shared privately. This is a manual operator procedure, not a public API or self-service recovery flow.
