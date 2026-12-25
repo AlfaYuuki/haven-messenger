@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const accountId = process.argv[2];
 if (accountId !== 'owner-a' && accountId !== 'owner-b') {
@@ -17,16 +20,19 @@ const sql = [
   `VALUES ('${tokenHash}', '${accountId}', ${expiresAt}, ${now});`,
 ].join(' ');
 
+const directory = mkdtempSync(join(tmpdir(), 'haven-invitation-'));
+const sqlPath = join(directory, 'invitation.sql');
+writeFileSync(sqlPath, sql, { encoding: 'utf8', mode: 0o600 });
+
 try {
   const args = [
     '--filter', '@haven/worker', 'exec', 'wrangler',
     'd1', 'execute', 'haven-db', '--remote',
-    '--config', 'wrangler.toml', '--command', sql,
+    '--config', 'wrangler.toml', '--file', sqlPath,
   ];
   if (process.platform === 'win32') {
-    // The SQL contains only fixed syntax, an allowlisted account ID, a hex
-    // digest, and numeric timestamps; it contains no double quotes.
-    const command = `pnpm ${args.slice(0, -2).join(' ')} --command="${sql}"`;
+    const quote = (value) => `"${String(value).replaceAll('"', '""')}"`;
+    const command = `pnpm ${args.map(quote).join(' ')}`;
     execFileSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', command], { stdio: 'inherit' });
   } else {
     execFileSync('pnpm', args, { stdio: 'inherit' });
@@ -36,5 +42,7 @@ try {
   console.log('Expires in 60 minutes. The database stores only its SHA-256 digest.');
 } catch {
   console.error('\nInvitation was not issued. Check Wrangler installation, authentication, D1 configuration, and migration status.');
-  process.exit(1);
+  process.exitCode = 1;
+} finally {
+  rmSync(directory, { recursive: true, force: true });
 }
