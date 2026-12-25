@@ -128,7 +128,7 @@ function App() {
     const status = await api<{ status: string }>('/api/devices/requests/status', { method: 'POST', body: JSON.stringify({ pairingToken }) });
     setPairingStatus(status.status);
     if (status.status !== 'approved') {
-      setNotice(status.status === 'expired' ? 'This pairing request expired. Start a new one.' : 'Still waiting for approval.');
+      setNotice(status.status === 'expired' ? 'This pairing request expired. Start a new one.' : status.status === 'denied' ? 'This pairing request was denied. Create a new request if you still need access.' : 'Still waiting for approval.');
       return;
     }
     const { options } = await api<{ options: Parameters<typeof startRegistration>[0]['optionsJSON'] }>(
@@ -264,7 +264,7 @@ function App() {
           <article className="card primary-card">
             <p className="eyebrow">RETURNING DEVICE</p>
             <h2>Sign in with a passkey</h2>
-            <p className="muted">Use the device-bound passkey registered to this device. Synced passkeys are not accepted for per-device approval.</p>
+            <p className="muted">Use a passkey from your platform passkey manager. M1 authorizes the passkey credential; separate cryptographic device identity arrives in M2.</p>
             <button className="button full" disabled={busy} onClick={() => void login()}>{busy ? 'Please wait…' : 'Continue with passkey'} <span>↗</span></button>
             <div className="fine-print">Your biometric or device PIN stays with your authenticator. HAVEN never receives it.</div>
           </article>
@@ -281,7 +281,7 @@ function App() {
           <article className="card pair-card">
             <p className="eyebrow">ADDITIONAL DEVICE</p>
             <h2>Request device access</h2>
-            <p className="muted">An already-authorized device must verify and approve this request before a device-bound passkey can be registered.</p>
+            <p className="muted">An already-authorized device must verify and approve this request before a passkey can be registered. Synced passkeys are supported; M1 approval authorizes the credential, not a unique physical device.</p>
             <label>Account<select value={accountId} onChange={(event) => setAccountId(event.target.value as AccountId)}><option value="owner-a">Account A</option><option value="owner-b">Account B</option></select></label>
             <label>Device name<input value={deviceLabel} onChange={(event) => setDeviceLabel(event.target.value)} maxLength={48} placeholder="e.g. Android phone" /></label>
             <button className="button secondary full" disabled={busy} onClick={() => void createPairingRequest()}>Create approval request</button>
