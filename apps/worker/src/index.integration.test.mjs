@@ -125,6 +125,7 @@ describe('device enrollment transaction guarantees', () => {
     database = new DatabaseSync(':memory:');
     database.exec(readFileSync(new URL('../migrations/0001_identity.sql', import.meta.url), 'utf8'));
     database.exec(readFileSync(new URL('../migrations/0002_device_authorization_hardening.sql', import.meta.url), 'utf8'));
+    database.exec(readFileSync(new URL('../migrations/0003_pairing_windows.sql', import.meta.url), 'utf8'));
     env = makeEnvironment(database);
 
     mockedWebAuthn.generateRegistrationOptions.mockResolvedValue({ challenge: 'pairing-registration-challenge' });
@@ -295,6 +296,62 @@ describe('device enrollment transaction guarantees', () => {
     expect(database.prepare('SELECT revoked_at FROM sessions WHERE token_hash = ?').get(sha256(sessionToken)).revoked_at).not.toBeNull();
     expect(database.prepare('SELECT status FROM device_authorization_requests WHERE id = ?').get(requestId).status).toBe('denied');
     expect(database.prepare('SELECT status FROM devices WHERE id = ?').get(pendingDeviceId).status).toBe('revoked');
+  });
+
+  it('accepts a synced passkey and records its backup metadata', async () => {
+    mockedWebAuthn.verifyRegistrationResponse.mockResolvedValueOnce({
+      verified: true,
+      registrationInfo: {
+        credentialDeviceType: 'multiDevice',
+        credentialBackedUp: true,
+        credential: {
+          id: 'credential-new',
+          publicKey: new Uint8Array([1, 2, 3]),
+          counter: 0,
+          transports: ['internal'],
+        },
+      },
+    });
+    const response = await beginRegistration();
+    const verifyRequest = new Request('http://localhost:8787/api/devices/requests/registration/verify', {
+      method: 'POST',
+      headers: { Origin: 'http://localhost:8787', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pairingToken, response }),
+    });
+    const result = await worker.fetch(verifyRequest, env);
+
+    expect(result.status).toBe(200);
+    expect(database.prepare('SELECT backup_eligible, backup_state FROM passkey_credentials WHERE credential_id = ?').get('credential-new')).toMatchObject({
+      backup_eligible: 1,
+      backup_state: 1,
+    });
+  });
+
+  it('requires an active device to open a one-use pairing window', async () => {
+    seedSession(database);
+    const assertion = await getStepUpAssertion(env, 'pairing-window');
+    const openRequest = new Request('http://localhost:8787/api/devices/pairing-window', {
+      method: 'POST',
+      headers: {
+        Origin: 'http://localhost:8787',
+        Cookie: `__Host-haven_session=${sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ response: assertion }),
+    });
+    const opened = await worker.fetch(openRequest, env);
+    expect(opened.status).toBe(201);
+    const { pairingWindowToken } = await opened.json();
+
+    const createRequest = () => new Request('http://localhost:8787/api/devices/requests', {
+      method: 'POST',
+      headers: { Origin: 'http://localhost:8787', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pairingWindowToken, deviceLabel: 'New phone' }),
+    });
+    const first = await worker.fetch(createRequest(), env);
+    expect(first.status).toBe(201);
+    const second = await worker.fetch(createRequest(), env);
+    expect(second.status).toBe(403);
   });
 
   it('refuses enrollment if the approving device is revoked after registration options are issued', async () => {
