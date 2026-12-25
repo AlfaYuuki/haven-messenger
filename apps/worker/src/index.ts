@@ -307,7 +307,7 @@ async function bootstrapOptions(request: Request, env: Env): Promise<Response> {
     `SELECT pc.credential_id, pc.transports_json
      FROM passkey_credentials pc
      JOIN devices d ON d.id = pc.device_id
-     WHERE d.account_id = ?`,
+     WHERE d.account_id = ? AND d.status = 'active'`,
   ).bind(invitation.account_id).all<{ credential_id: string; transports_json: string }>();
   const options = await generateRegistrationOptions({
     rpName: 'HAVEN',
@@ -818,7 +818,7 @@ async function pairingRegistrationOptions(request: Request, env: Env): Promise<R
     `SELECT pc.credential_id, pc.transports_json
      FROM passkey_credentials pc
      JOIN devices d ON d.id = pc.device_id
-     WHERE d.account_id = ?`,
+     WHERE d.account_id = ? AND d.status = 'active'`,
   ).bind(row.account_id).all<{ credential_id: string; transports_json: string }>();
   const options = await generateRegistrationOptions({
     rpName: 'HAVEN',
@@ -1045,6 +1045,9 @@ async function logoutAll(request: Request, env: Env, session: Session): Promise<
       `UPDATE devices SET status = 'revoked', revoked_at = ?
        WHERE account_id = ? AND status = 'pending'`,
     ).bind(now, session.account_id),
+    env.DB.prepare(
+      'DELETE FROM device_pairing_windows WHERE account_id = ? AND used_by_request_id IS NULL',
+    ).bind(session.account_id),
     env.DB.prepare(
       'UPDATE sessions SET revoked_at = ? WHERE account_id = ? AND revoked_at IS NULL',
     ).bind(now, session.account_id),
