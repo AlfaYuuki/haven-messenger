@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS device_authorization_requests (
   id TEXT PRIMARY KEY,
   account_id TEXT NOT NULL REFERENCES accounts(id),
   pending_device_id TEXT NOT NULL UNIQUE REFERENCES devices(id),
+  pairing_token_hash TEXT NOT NULL UNIQUE,
   status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
   approved_by_device_id TEXT REFERENCES devices(id),
   expires_at INTEGER NOT NULL,
