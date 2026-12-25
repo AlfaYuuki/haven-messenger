@@ -7,7 +7,7 @@ import {
   type AuthenticatorTransport,
   type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
-import { createOpaqueToken, sha256Hex } from './auth-crypto';
+import { consumeChallenge, createOpaqueToken, sha256Hex, type ChallengePurpose } from './auth-crypto';
 
 interface Env {
   DB: D1Database;
@@ -183,7 +183,7 @@ async function saveChallenge(
 async function claimChallenge(
   env: Env,
   challenge: string,
-  purpose: 'registration' | 'authentication' | 'device-approval',
+  purpose: ChallengePurpose,
   accountId: string | null,
   deviceId: string | null,
   contextId: string | null,
@@ -191,13 +191,12 @@ async function claimChallenge(
   if (!challenge || challenge.length > 1024) return null;
   const now = Date.now();
   const digest = await sha256Hex(challenge);
-  const result = await env.DB.prepare(
-    `UPDATE auth_challenges SET consumed_at = ?
-     WHERE challenge_hash = ? AND purpose = ?
-       AND account_id IS ? AND device_id IS ? AND context_id IS ?
-       AND consumed_at IS NULL AND expires_at > ?`,
-  ).bind(now, digest, purpose, accountId, deviceId, contextId, now).run();
-  return result.meta.changes === 1 ? digest : null;
+  const consumed = await consumeChallenge(env.DB, challenge, purpose, now, {
+    accountId,
+    deviceId,
+    contextId,
+  });
+  return consumed ? digest : null;
 }
 
 async function createSession(
