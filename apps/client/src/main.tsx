@@ -11,6 +11,13 @@ type ApiResult = Record<string, any>;
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/u, '') ?? '';
 
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
 async function api<T extends ApiResult = ApiResult>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
@@ -18,7 +25,9 @@ async function api<T extends ApiResult = ApiResult>(path: string, init: RequestI
     headers: { ...(init.body ? { 'Content-Type': 'application/json' } : {}), ...init.headers },
   });
   const payload: ApiResult = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(typeof payload.error === 'string' ? payload.error : 'The request failed.');
+  if (!response.ok) {
+    throw new ApiError(typeof payload.error === 'string' ? payload.error : 'The request failed.', response.status);
+  }
   return payload as T;
 }
 
@@ -48,10 +57,14 @@ function App() {
       ]);
       setDevices(deviceResult.devices ?? []);
       setRequests(requestResult.requests ?? []);
-    } catch {
-      setMe(null);
-      setDevices([]);
-      setRequests([]);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) {
+        setMe(null);
+        setDevices([]);
+        setRequests([]);
+      } else {
+        setError('Unable to refresh account state. Your current session view has been preserved; retry when the connection is available.');
+      }
     } finally {
       setLoading(false);
     }
