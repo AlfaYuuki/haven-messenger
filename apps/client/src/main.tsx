@@ -36,7 +36,7 @@ function App() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [requests, setRequests] = useState<PendingRequest[]>([]);
   const [invitation, setInvitation] = useState('');
-  const [accountId, setAccountId] = useState<AccountId>('owner-a');
+  const [pairingWindowSecret, setPairingWindowSecret] = useState('');
   const [deviceLabel, setDeviceLabel] = useState('');
   const [pairingToken, setPairingToken] = useState('');
   const [pairingCode, setPairingCode] = useState('');
@@ -111,12 +111,24 @@ function App() {
     await refresh();
   });
 
+  const openPairingWindow = () => run(async () => {
+    const response = await stepUp('pairing-window');
+    const result = await api<{ pairingWindowToken: string; expiresAt: number }>(
+      '/api/devices/pairing-window',
+      { method: 'POST', body: JSON.stringify({ response }) },
+    );
+    setPairingWindowSecret(result.pairingWindowToken);
+    setNotice('A one-use pairing window is open for 10 minutes. Share its token only with the device you are adding.');
+  });
+
   const createPairingRequest = () => run(async () => {
+    if (!pairingWindowSecret.trim()) throw new Error('Enter the one-use pairing token opened by an authorized device.');
     if (!deviceLabel.trim()) throw new Error('Enter a name for this device.');
     const result = await api<{ requestId: string; pairingToken: string; pairingCode: string; expiresAt: number }>(
       '/api/devices/requests',
-      { method: 'POST', body: JSON.stringify({ accountId, deviceLabel: deviceLabel.trim() }) },
+      { method: 'POST', body: JSON.stringify({ pairingWindowToken: pairingWindowSecret.trim(), deviceLabel: deviceLabel.trim() }) },
     );
+    setPairingWindowSecret('');
     setPairingToken(result.pairingToken);
     setPairingCode(result.pairingCode);
     setPairingStatus('pending');
@@ -254,6 +266,19 @@ function App() {
             </section>
           </div>
 
+          <section className="card">
+            <p className="eyebrow">AUTHORIZE A NEW DEVICE</p>
+            <h3>Open a pairing window</h3>
+            <p className="muted">Verify your passkey to create a one-use token. Enter that token on the new device within 10 minutes.</p>
+            <button className="button secondary" disabled={busy} onClick={() => void openPairingWindow()}>Verify & open pairing window</button>
+            {pairingWindowSecret && <div className="pairing-box">
+              <span className="eyebrow">ONE-USE PAIRING TOKEN</span>
+              <code>{pairingWindowSecret}</code>
+              <button className="text-button" onClick={() => void navigator.clipboard?.writeText(pairingWindowSecret)}>Copy token</button>
+              <p className="muted">Treat this as a temporary access credential. It expires after 10 minutes or one successful request.</p>
+            </div>}
+          </section>
+
           <div className="session-actions">
             <button className="button secondary" disabled={busy} onClick={() => void logout()}>Sign out</button>
             <button className="text-button danger-text" disabled={busy} onClick={() => void logoutAll()}>Sign out all devices</button>
@@ -281,8 +306,8 @@ function App() {
           <article className="card pair-card">
             <p className="eyebrow">ADDITIONAL DEVICE</p>
             <h2>Request device access</h2>
-            <p className="muted">An already-authorized device must verify and approve this request before a passkey can be registered. Synced passkeys are supported; M1 approval authorizes the credential, not a unique physical device.</p>
-            <label>Account<select value={accountId} onChange={(event) => setAccountId(event.target.value as AccountId)}><option value="owner-a">Account A</option><option value="owner-b">Account B</option></select></label>
+            <p className="muted">An already-authorized device must open a short-lived pairing window and approve this request before a passkey can be registered. Synced passkeys are supported; M1 approval authorizes the credential, not a unique physical device.</p>
+            <label>One-use pairing token<input type="password" autoComplete="off" value={pairingWindowSecret} onChange={(event) => setPairingWindowSecret(event.target.value)} placeholder="Paste token from an authorized device" /></label>
             <label>Device name<input value={deviceLabel} onChange={(event) => setDeviceLabel(event.target.value)} maxLength={48} placeholder="e.g. Android phone" /></label>
             <button className="button secondary full" disabled={busy} onClick={() => void createPairingRequest()}>Create approval request</button>
             {pairingToken && <div className="pairing-box">
