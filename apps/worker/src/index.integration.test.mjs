@@ -191,6 +191,70 @@ describe('device enrollment transaction guarantees', () => {
     return makeRegistrationResponse('pairing-registration-challenge');
   }
 
+  it('rejects state-changing requests from an untrusted origin', async () => {
+    const request = new Request('http://localhost:8787/api/auth/login/options', {
+      method: 'POST',
+      headers: { Origin: 'https://attacker.example', 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const result = await worker.fetch(request, env);
+    expect(result.status).toBe(403);
+    expect(database.prepare('SELECT COUNT(*) AS total FROM auth_challenges').get().total).toBe(0);
+  });
+
+  it('rejects an expired session', async () => {
+    const now = Date.now();
+    database.prepare(
+      `INSERT INTO sessions (id, token_hash, account_id, device_id, created_at, expires_at, last_seen_at)
+       VALUES ('88888888-8888-4888-8888-888888888888', ?, 'owner-a', ?, ?, ?, ?)`,
+    ).run(sha256(sessionToken), approverId, now - 10_000, now - 1, now - 10_000);
+    const request = new Request('http://localhost:8787/api/me', {
+      headers: { Cookie: `__Host-haven_session=${sessionToken}` },
+    });
+    const result = await worker.fetch(request, env);
+    expect(result.status).toBe(401);
+  });
+
+  it('rejects cross-account device approval', async () => {
+    const otherDeviceId = '99999999-9999-4999-8999-999999999999';
+    const otherRequestId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const now = Date.now();
+    database.prepare(
+      `INSERT INTO devices (id, account_id, label, status, created_at)
+       VALUES (?, 'owner-b', 'Other account phone', 'pending', ?)`,
+    ).run(otherDeviceId, now);
+    database.prepare(
+      `INSERT INTO device_authorization_requests
+       (id, account_id, pending_device_id, pairing_token_hash, verification_code_hash, status, expires_at, created_at)
+       VALUES (?, 'owner-b', ?, ?, ?, 'pending', ?, ?)`,
+    ).run(otherRequestId, otherDeviceId, sha256('other-account-pairing-token'), sha256('ABCD2345'), now + 60_000, now);
+    seedSession(database);
+    const assertion = await getStepUpAssertion(env, `approve:${otherRequestId}`);
+    const request = new Request('http://localhost:8787/api/devices/requests/approve', {
+      method: 'POST',
+      headers: {
+        Origin: 'http://localhost:8787',
+        Cookie: `__Host-haven_session=${sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ requestId: otherRequestId, pairingCode: 'ABCD2345', response: assertion }),
+    });
+    const result = await worker.fetch(request, env);
+    expect(result.status).toBe(409);
+    expect(database.prepare('SELECT status FROM device_authorization_requests WHERE id = ?').get(otherRequestId).status).toBe('pending');
+    expect(database.prepare('SELECT revoked_at FROM sessions WHERE token_hash = ?').get(sha256(sessionToken)).revoked_at).toBeNull();
+  });
+
+  it('rejects oversized JSON bodies', async () => {
+    const request = new Request('http://localhost:8787/api/auth/login/verify', {
+      method: 'POST',
+      headers: { Origin: 'http://localhost:8787', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ response: { id: 'credential-unknown', padding: 'x'.repeat(70 * 1024) } }),
+    });
+    const result = await worker.fetch(request, env);
+    expect(result.status).toBe(400);
+  });
+
   it('requires a fresh passkey assertion and rotates the session when approving a device', async () => {
     database.prepare(
       `UPDATE device_authorization_requests
