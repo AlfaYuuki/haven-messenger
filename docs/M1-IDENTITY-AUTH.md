@@ -1,6 +1,6 @@
 # M1 — Identity & Authentication
 
-**Status:** Implementation in progress  
+**Status:** M1.2–M1.4 implementation committed; live integration and security validation remain.  
 **Decisions:** Passkeys (WebAuthn); new-device authorization by an already-authorized device; exactly two account slots; no public signup.
 
 ## Scope
