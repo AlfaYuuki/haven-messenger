@@ -18,7 +18,7 @@
 - [x] Hashed challenges, opaque sessions, secure cookies, and device registry
 - [x] Additional-device approval and revocation UI
 - [x] Atomic enrollment/revocation hardening and approval invalidation
-- [x] Device-bound passkey policy, comparison code, and fresh passkey step-up
+- [x] Synced and device-bound passkey support, comparison code, and fresh passkey step-up
 - [x] Automated route and SQLite-backed transaction regression tests
 - [ ] Complete hosted CI validation on the final remediation head
 - [ ] Run full local Worker/D1 integration and browser WebAuthn tests
